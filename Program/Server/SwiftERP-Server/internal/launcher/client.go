@@ -39,8 +39,12 @@ func (c *Client) Ready(ctx context.Context, identity release.Identity) error {
 
 func (c *Client) Call(ctx context.Context, method, path string, input, output any) error {
 	if path != "/ready" {
+		timeout := 12 * time.Second
+		if path == "/check" {
+			timeout = 40 * time.Second
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	target, err := url.JoinPath(c.address, path)

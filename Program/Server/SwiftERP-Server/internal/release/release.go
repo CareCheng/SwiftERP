@@ -26,6 +26,7 @@ import (
 )
 
 const Repository = "https://github.com/CareCheng/SwiftERP"
+const UpdateFeed = "https://raw.githubusercontent.com/CareCheng/SwiftERP/update-feed"
 const LauncherProtocol = 1
 const maxPackage = 256 << 20
 
@@ -183,55 +184,45 @@ func (m Manifest) source(current Identity) (*Source, error) {
 }
 
 type Info struct {
-	Tag   string `json:"tag_name"`
-	Notes string `json:"body"`
-	Draft bool   `json:"draft"`
-	RC    bool   `json:"prerelease"`
+	Tag, Notes string
 }
 
 type Feed struct {
-	key      ed25519.PublicKey
-	client   *http.Client
-	api, web string
+	key        ed25519.PublicKey
+	client     *http.Client
+	index, web string
 }
 
 func NewFeed(key ed25519.PublicKey) *Feed {
 	return &Feed{key: key, client: &http.Client{Timeout: 4 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		host := r.URL.Hostname()
 		if len(via) > 4 || r.URL.Scheme != "https" || r.URL.User != nil ||
-			(host != "github.com" && host != "api.github.com" && !strings.HasSuffix(host, ".githubusercontent.com")) {
+			(host != "github.com" && !strings.HasSuffix(host, ".githubusercontent.com")) {
 			return errors.New("更新下载重定向无效")
 		}
 		return nil
-	}}, api: "https://api.github.com/repos/CareCheng/SwiftERP/releases", web: Repository + "/releases/download"}
+	}}, index: UpdateFeed, web: Repository + "/releases/download"}
 }
 
 func (f *Feed) Latest(ctx context.Context, channel string) (Info, error) {
-	var stable Info
-	if channel == "stable" {
-		err := f.json(ctx, f.api+"/latest", &stable)
-		return stable, err
+	if channel != "stable" && channel != "rc" {
+		return Info{}, errors.New("更新渠道无效")
 	}
-	var releases []Info
-	if err := f.json(ctx, f.api+"?per_page=30", &releases); err != nil {
-		return stable, err
+	var index struct {
+		Version string `json:"version"`
+		Notes   string `json:"notes"`
 	}
-	for _, entry := range releases {
-		if !entry.Draft && ValidTag(entry.Tag) && semver.Compare(entry.Tag, stable.Tag) > 0 {
-			stable = entry
-		}
+	if err := f.json(ctx, f.index+"/"+channel+"/client-updates.json", &index); err != nil {
+		return Info{}, err
 	}
-	if stable.Tag == "" {
-		return stable, errors.New("渠道暂无 SwiftERP 发行版")
-	}
-	return stable, nil
+	return Info{Tag: index.Version, Notes: index.Notes}, nil
 }
 
 func (f *Feed) Manifest(ctx context.Context, tag string) (Manifest, error) {
 	if !ValidTag(tag) {
 		return Manifest{}, errors.New("发行标签无效")
 	}
-	response, err := f.get(ctx, f.asset(tag, "server-update.json"))
+	response, err := f.get(ctx, f.index+"/versions/"+tag+"/server-update.json")
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -322,7 +313,11 @@ func (f *Feed) get(ctx context.Context, address string) (*http.Response, error) 
 	req.Header.Set("User-Agent", "SwiftERP-Updater")
 	response, err := f.client.Do(req)
 	if err != nil {
-		return nil, err
+		var requestError *url.Error
+		if errors.As(err, &requestError) {
+			err = requestError.Err
+		}
+		return nil, fmt.Errorf("连接 GitHub 更新源失败: %w", err)
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()

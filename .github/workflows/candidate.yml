@@ -386,3 +386,8 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/swifterp-server"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx imagetools create --tag "$image:stable" "$image:$GITHUB_REF_NAME"
+      - name: Publish the public update feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash Program/Server/SwiftERP-Server/deploy/publish-update-feed.sh

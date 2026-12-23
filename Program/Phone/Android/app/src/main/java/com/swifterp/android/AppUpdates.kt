@@ -17,7 +17,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URL
@@ -65,17 +64,10 @@ internal class AppUpdates(context: Context) {
     }
 
     private fun latest(includeCandidates: Boolean): AppRelease? {
-        val root = "https://github.com/CareCheng/SwiftERP/releases"
-        val tag = if (includeCandidates) {
-            val releases = JSONArray(get("https://api.github.com/repos/CareCheng/SwiftERP/releases?per_page=20"))
-            (0 until releases.length()).asSequence().map(releases::getJSONObject)
-                .filter { !it.optBoolean("draft") }
-                .map { it.getString("tag_name") }.firstOrNull { tagPattern.matches(it) }
-        } else null
-        val directory = if (tag == null) "$root/latest/download" else "$root/download/$tag"
-        val manifest = JSONObject(get("$directory/client-updates.json"))
+        val channel = if (includeCandidates) "rc" else "stable"
+        val manifest = JSONObject(get("https://raw.githubusercontent.com/CareCheng/SwiftERP/update-feed/$channel/client-updates.json"))
         val version = manifest.getString("version")
-        kotlin.check(tagPattern.matches(version) && (tag == null && !version.contains("-") || tag == version))
+        kotlin.check(tagPattern.matches(version) && (includeCandidates || !version.contains("-")))
         val build = manifest.getJSONObject("android").getInt("build")
         return if (build > BuildConfig.VERSION_CODE) AppRelease(version, manifest.optString("notes")) else null
     }

@@ -46,9 +46,11 @@ func TestVerifiedRouteAndPackage(t *testing.T) {
 		Sources: []Source{{MinSchema: 6, MaxSchema: 11, Via: bridge.Version}, {MinSchema: 12, MaxSchema: 18}}, Assets: assets}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1.2.0/server-update.json", "/v1.4.0/server-update.json":
+		case "/rc/client-updates.json":
+			json.NewEncoder(w).Encode(map[string]string{"version": target.Version, "notes": "test release"})
+		case "/versions/v1.2.0/server-update.json", "/versions/v1.4.0/server-update.json":
 			m := bridge
-			if r.URL.Path == "/v1.4.0/server-update.json" {
+			if r.URL.Path == "/versions/v1.4.0/server-update.json" {
 				m = target
 			}
 			data, _ := json.Marshal(m)
@@ -60,8 +62,12 @@ func TestVerifiedRouteAndPackage(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	feed := &Feed{key: pub, web: server.URL, client: server.Client()}
+	feed := &Feed{key: pub, web: server.URL, index: server.URL, client: server.Client()}
 	ctx := context.Background()
+	latest, err := feed.Latest(ctx, "rc")
+	if err != nil || latest.Tag != target.Version || latest.Notes != "test release" {
+		t.Fatalf("unexpected candidate index %v, %v", latest, err)
+	}
 	stops, err := Route(ctx, Identity{"v1.0.0", 6}, target.Version, "linux-amd64", feed.Manifest)
 	if err != nil || len(stops) != 2 || stops[0].Version != bridge.Version {
 		t.Fatalf("unexpected bridge route %v, %v", stops, err)

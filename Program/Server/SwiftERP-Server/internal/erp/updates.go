@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"time"
 )
 
 func (a *app) updateRoutes(mux *http.ServeMux, options ServerOptions, administration *sync.Mutex) {
@@ -22,6 +23,7 @@ func (a *app) updateRoutes(mux *http.ServeMux, options ServerOptions, administra
 		if input.Channel != "stable" && input.Channel != "rc" {
 			return invalid("更新渠道无效")
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
 		return updateCall(w, r, options, "POST", "/check", input, 200)
 	}))
 	mux.HandleFunc("POST /api/v1/server/update", a.require("web-admin", func(w http.ResponseWriter, r *http.Request, p principal, _ authentication) error {

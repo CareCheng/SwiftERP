@@ -1,11 +1,9 @@
-use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{sync::Mutex, time::Duration};
 use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const RELEASES: &str = "https://github.com/CareCheng/SwiftERP/releases";
-const API: &str = "https://api.github.com/repos/CareCheng/SwiftERP/releases?per_page=20";
+const UPDATE_FEED: &str = "https://raw.githubusercontent.com/CareCheng/SwiftERP/update-feed";
 
 #[derive(Default)]
 pub struct PendingUpdate(Mutex<Option<Update>>);
@@ -16,49 +14,6 @@ pub struct UpdateStatus {
     current: String,
     version: Option<String>,
     notes: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-}
-
-async fn endpoint(candidate: bool) -> Result<String, String> {
-    if !candidate {
-        return Ok(format!("{RELEASES}/latest/download/desktop-update.json"));
-    }
-    let releases = reqwest::Client::builder()
-        .user_agent("SwiftERP")
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "无法初始化更新检查")?
-        .get(API)
-        .send()
-        .await
-        .and_then(|response| response.error_for_status())
-        .map_err(|_| "暂时无法读取官方候选版本")?
-        .json::<Vec<Release>>()
-        .await
-        .map_err(|_| "官方候选版本信息无效")?;
-    let tag = releases
-        .iter()
-        .filter(|entry| !entry.draft)
-        .filter_map(|entry| {
-            let version = Version::parse(entry.tag_name.strip_prefix('v')?).ok()?;
-            if !version.build.is_empty()
-                || !version.pre.is_empty() && !version.pre.as_str().starts_with("rc.")
-            {
-                return None;
-            }
-            Some((version, &entry.tag_name))
-        })
-        .max_by(|left, right| left.0.cmp(&right.0));
-    match tag {
-        Some((_, tag)) => Ok(format!("{RELEASES}/download/{tag}/desktop-update.json")),
-        None => Err("当前没有桌面发布候选".into()),
-    }
 }
 
 #[tauri::command]
@@ -85,7 +40,12 @@ pub async fn desktop_update_check(
     if !available {
         return Ok(status);
     }
-    let address = endpoint(candidate.unwrap_or_else(|| !version.pre.is_empty())).await?;
+    let channel = if candidate.unwrap_or_else(|| !version.pre.is_empty()) {
+        "rc"
+    } else {
+        "stable"
+    };
+    let address = format!("{UPDATE_FEED}/{channel}/desktop-update.json");
     let mut update = app
         .updater_builder()
         .endpoints(vec![address.parse().map_err(|_| "更新地址无效")?])

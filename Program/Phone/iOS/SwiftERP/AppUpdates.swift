@@ -9,11 +9,6 @@ final class AppUpdates {
         let ios: Build
     }
 
-    private struct Release: Decodable {
-        let tag_name: String
-        let draft: Bool
-    }
-
     static let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     static let currentBuild = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
     private static let interval: TimeInterval = 6 * 60 * 60
@@ -56,20 +51,11 @@ final class AppUpdates {
     }
 
     private func latest() async throws -> Available {
-        let root = "https://github.com/CareCheng/SwiftERP/releases"
-        var candidate: String?
-        if candidates {
-            let history = try await get("https://api.github.com/repos/CareCheng/SwiftERP/releases?per_page=20")
-            let releases = try JSONDecoder().decode([Release].self, from: history)
-            candidate = releases.first {
-                !$0.draft && $0.tag_name.wholeMatch(of: Self.tag) != nil
-            }?.tag_name
-        }
-        let directory = candidate.map { "download/\($0)" } ?? "latest/download"
-        let data = try await get("\(root)/\(directory)/client-updates.json")
+        let channel = candidates ? "rc" : "stable"
+        let data = try await get("https://raw.githubusercontent.com/CareCheng/SwiftERP/update-feed/\(channel)/client-updates.json")
         let result = try JSONDecoder().decode(Available.self, from: data)
         guard result.version.wholeMatch(of: Self.tag) != nil,
-              candidate.map({ $0 == result.version }) ?? !result.version.contains("-") else {
+              candidates || !result.version.contains("-") else {
             throw URLError(.cannotDecodeContentData)
         }
         return result

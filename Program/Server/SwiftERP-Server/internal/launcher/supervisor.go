@@ -424,7 +424,7 @@ func (s *supervisor) control(w http.ResponseWriter, r *http.Request) {
 			write(400, map[string]string{"error": "更新渠道无效"})
 			return
 		}
-		check, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		check, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 		defer cancel()
 		plan, err := s.check(check, saved.Active.Identity, input.Channel)
 		if err != nil {
@@ -466,7 +466,7 @@ func (s *supervisor) check(ctx context.Context, current release.Identity, channe
 	}
 	plan := proposal{Current: current.Version, Latest: latest.Tag, Notes: latest.Notes,
 		Route: []release.Identity{}, until: time.Now().Add(10 * time.Minute)}
-	if latest.Draft || !release.ValidTag(latest.Tag) || (channel == "stable" && (latest.RC || semver.Prerelease(latest.Tag) != "")) {
+	if !release.ValidTag(latest.Tag) || (channel == "stable" && semver.Prerelease(latest.Tag) != "") {
 		return plan, errors.New("官方渠道的发行标签无效")
 	}
 	if semver.Compare(latest.Tag, current.Version) > 0 && s.feed != nil {
@@ -485,7 +485,9 @@ func (s *supervisor) check(ctx context.Context, current release.Identity, channe
 	if notes := []rune(plan.Notes); len(notes) > 8192 {
 		plan.Notes = string(notes[:8192])
 	}
-	s.cached[channel] = plan
+	if plan.Problem == "" {
+		s.cached[channel] = plan
+	}
 	return plan, nil
 }
 
