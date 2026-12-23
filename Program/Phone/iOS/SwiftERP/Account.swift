@@ -225,26 +225,47 @@ struct AccountScreen: View {
     @State private var operation: Task<Void, Never>?
 
     var body: some View {
-        SwiftSheet(title: securityView ? "两步验证与 Passkey" : "我的账户", locked: busy, width: 580, close: close,
-            back: securityView && pending == nil ? ("返回账户资料", returnToProfile) : nil) {
-            ErrorMessage(message: error)
-            if passkeyPending { Button("取消验证") { operation?.cancel() }.buttonStyle(SwiftAction()) }
-            if !report.isEmpty { Label(report, systemImage: "checkmark.circle").foregroundStyle(Palette.accent) }
-            if let profile {
-                if let pending { verification(profile, pending) }
-                else if securityView { securityFields(profile) }
-                else { profileFields(profile) }
-            } else if error == nil {
-                ProgressView("正在读取账户资料…")
-            } else {
-                Button("重试") { run { try await reload(resetDraft: true) } }
-                    .buttonStyle(SwiftAction()).disabled(busy)
-            }
+        SwiftSheet(title: securityView ? "两步验证与 Passkey" : "我的账户",
+                   locked: busy, width: 580, close: close, back: backToProfile) {
+            accountFeedback
+            accountContent
         }
-        .task {
-            do { try await reload(resetDraft: true) }
-            catch is CancellationError {} catch { self.error = error.localizedDescription }
+        .task { await loadProfile() }
+    }
+
+    private var backToProfile: (label: String, action: () -> Void)? {
+        guard securityView, pending == nil else { return nil }
+        return ("返回账户资料", { returnToProfile() })
+    }
+
+    @ViewBuilder
+    private var accountFeedback: some View {
+        ErrorMessage(message: error)
+        if passkeyPending {
+            Button("取消验证") { operation?.cancel() }.buttonStyle(SwiftAction())
         }
+        if !report.isEmpty {
+            Label(report, systemImage: "checkmark.circle").foregroundStyle(Palette.accent)
+        }
+    }
+
+    @ViewBuilder
+    private var accountContent: some View {
+        if let profile {
+            if let pending { verification(profile, pending) }
+            else if securityView { securityFields(profile) }
+            else { profileFields(profile) }
+        } else if error == nil {
+            ProgressView("正在读取账户资料…")
+        } else {
+            Button("重试") { run { try await reload(resetDraft: true) } }
+                .buttonStyle(SwiftAction()).disabled(busy)
+        }
+    }
+
+    private func loadProfile() async {
+        do { try await reload(resetDraft: true) }
+        catch is CancellationError {} catch { self.error = error.localizedDescription }
     }
 
     private func returnToProfile() {
