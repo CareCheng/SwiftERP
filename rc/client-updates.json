@@ -1,10 +1,10 @@
 {
-  "version": "v0.1.2-rc.2",
-  "notes": "# SwiftERP v0.1.2-rc.2\n\n- 官方服务端和桌面包内置更新验证公钥。管理员或桌面用户可检查并确认更新，无需配置更新密钥。\n- 二进制和 Docker 服务端使用同一更新流程。对已安装 `v0.1.2-rc.1` 的实例，先更换为本候选的启动器，Docker 保留原卷切换为本候选镜像，再从 Web 应用本候选更新。\n- 各端按安装包所属渠道检查更新。候选包默认查看候选和正式版，正式包默认查看稳定版。Android 和 iOS 显示新版本与更新日志。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端提供 Windows NSIS、Linux DEB 及 macOS Universal 应用。候选安装包的系统签名与公证按分发要求处理。\n- Android 提供 Debug APK 与未签名 Release APK，iOS 提供未签名设备包。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.2。\n- 服务端和桌面端可直接检查并安装官方更新。安装时自动验证签名，无需配置更新密钥。\n- Android 和 iOS 提供新版本和更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/51283685431。\n",
+  "version": "v0.1.2-rc.3",
+  "notes": "# SwiftERP v0.1.2-rc.3\n\n- 服务端、桌面和移动端通过公开更新索引检查版本。官方发行包内置渠道和更新验证信息。\n- 二进制和 Docker 部署可在 Web 管理页执行服务端更新。旧候选首次转入此更新渠道时，先更换启动器或 Docker 镜像并保留状态目录，再在 Web 应用更新。\n- 桌面端支持应用内更新。Android 和 iOS 提供版本及更新日志提示。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端提供 Windows NSIS、Linux DEB 及 macOS Universal 应用。候选安装包的系统签名与公证按分发要求处理。\n- Android 提供 Debug APK 与未签名 Release APK，iOS 提供未签名设备包。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.3。\n- 服务端和桌面端可直接检查并安装官方更新。安装时自动验证签名，无需配置更新密钥。\n- Android 和 iOS 提供新版本和更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/51292786574。\n",
   "android": {
-    "build": 4
+    "build": 5
   },
   "ios": {
-    "build": 4
+    "build": 5
   }
 }
