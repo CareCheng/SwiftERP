@@ -1,0 +1,1466 @@
+openapi: 3.1.0
+info:
+  title: SwiftERP API
+  version: 1.6.0
+servers:
+  - url: /api/v1
+security:
+  - AppSession: []
+  - WebSession: []
+paths:
+  /health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: SwiftERP 服务版本
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service, apiVersion]
+                properties:
+                  service: { const: SwiftERP }
+                  apiVersion: { const: 1 }
+        default: { $ref: '#/components/responses/Error' }
+  /setup:
+    get:
+      operationId: getSetupState
+      security: []
+      responses:
+        '200':
+          description: 是否需要从本机读取一次性密钥并创建初始账号
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [required]
+                properties:
+                  required: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: completeSetup
+      security: []
+      description: 同源 Web 请求使用本机生成的一次性密钥创建组织和初始管理员，设置完成后入口关闭。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key, organization, username, password]
+              properties:
+                key: { type: string, writeOnly: true }
+                organization: { type: string }
+                username: { type: string, pattern: '^[a-z0-9][a-z0-9._-]{1,63}$' }
+                password: { type: string, writeOnly: true }
+      responses:
+        '204': { description: 初始化成功 }
+        default: { $ref: '#/components/responses/Error' }
+  /server/settings:
+    get:
+      operationId: getServerSettings
+      security:
+        - WebSession: []
+      responses:
+        '200': { $ref: '#/components/responses/ServerSettings' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: updateServerSettings
+      description: 由系统管理员通过同源 Web 保存访问地址、监听端口和运行文件路径，重启后生效。
+      security:
+        - WebSession: []
+      parameters:
+        - in: header
+          name: If-Match
+          required: true
+          schema: { type: string, pattern: '^"[0-9a-f]{64}"$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServerSettingsInput' }
+      responses:
+        '200': { $ref: '#/components/responses/ServerSettings' }
+        '412': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /session:
+    post:
+      operationId: login
+      security: []
+      description: Web 请求须携带受信同源 Origin。应用通过 JSON 接收会话，Web 通过 HttpOnly Cookie 接收会话。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Login' }
+      responses:
+        '200':
+          description: 当前身份
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '202': { $ref: '#/components/responses/SecondFactorRequired' }
+        '429':
+          description: 登录限速
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      operationId: getSession
+      responses:
+        '200':
+          description: 当前会话和组织
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: logout
+      responses:
+        '204': { description: 会话已撤销 }
+        default: { $ref: '#/components/responses/Error' }
+  /session/verify:
+    post:
+      operationId: completeSecondFactor
+      description: 使用验证码或恢复码完成第二步。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attempt, client, method, code]
+              properties:
+                attempt: { $ref: '#/components/schemas/VerificationToken' }
+                client: { enum: [app, web] }
+                method: { enum: [totp, recovery] }
+                code: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: 已登录或资料已保存。App 登录响应含 token，Web 登录使用 Cookie。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+  /account:
+    get:
+      operationId: getOwnAccount
+      description: 读取当前账户及已绑定的方式。
+      responses:
+        '200':
+          description: 账户资料
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountProfile' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: updateOwnAccount
+      description: 更新显示名称、登录用户名或密码。
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, username]
+              properties:
+                name: { type: string }
+                username: { type: string }
+                password: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: 已登录或资料已保存。App 登录响应含 token，Web 登录使用 Cookie。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+  /account/verify:
+    post:
+      operationId: reverifyOwnAccount
+      description: 重新验证当前会话。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, writeOnly: true }
+                method: { enum: ['', totp, recovery] }
+                code: { type: string, writeOnly: true }
+      responses:
+        '204':
+          description: 操作已完成
+        default: { $ref: '#/components/responses/Error' }
+  /account/totp:
+    post:
+      operationId: bindOwnAuthenticator
+      description: 发送空对象开始绑定，提交验证码完成绑定。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                attempt: { $ref: '#/components/schemas/VerificationToken' }
+                code: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: 一次性绑定信息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attempt, secret, uri]
+                properties:
+                  attempt: { $ref: '#/components/schemas/VerificationToken' }
+                  secret: { type: string }
+                  uri: { type: string }
+        '204':
+          description: 操作已完成
+        default: { $ref: '#/components/responses/Error' }
+  /account/security:
+    post:
+      operationId: updateOwnAccountSecurity
+      description: 管理两步验证、恢复码、验证器和 Passkey。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { enum: [mfa, recovery, totp.remove, passkey.remove, passkey.rename] }
+                enabled: { type: boolean }
+                id: { type: string }
+                label: { type: string }
+      responses:
+        '200':
+          description: 开启两步验证或重新生成时一次性返回恢复码
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recoveryCodes: { type: [array, 'null'], items: { type: string } }
+        default: { $ref: '#/components/responses/Error' }
+  /passkeys:
+    get:
+      operationId: passkeyAvailability
+      description: 当前服务器的 Passkey 状态与域名。
+      security: []
+      responses:
+        '200':
+          description: 实例能力
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available, rpId]
+                properties:
+                  available: { type: boolean }
+                  rpId: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /passkeys/start:
+    post:
+      operationId: beginPasskey
+      description: 开始无密码、第二步、重新验证或注册。后两项需要当前会话。
+      security: [{}, { AppSession: [] }, { WebSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client]
+              properties:
+                client: { enum: [app, web] }
+                mode: { enum: [login, second, reauth, register] }
+                attempt: { type: string }
+                bridge: { $ref: '#/components/schemas/VerificationToken' }
+                label: { type: string }
+      responses:
+        '200':
+          description: WebAuthn 创建或登录参数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attempt, mode, publicKey]
+                properties:
+                  attempt: { $ref: '#/components/schemas/VerificationToken' }
+                  mode: { enum: [login, second, reauth, register] }
+                  publicKey: { type: object }
+        default: { $ref: '#/components/responses/Error' }
+  /passkeys/finish:
+    post:
+      operationId: completePasskey
+      description: 提交标准 WebAuthn 凭据 JSON。
+      security: [{}, { AppSession: [] }, { WebSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client, attempt, credential]
+              properties:
+                client: { enum: [app, web] }
+                attempt: { $ref: '#/components/schemas/VerificationToken' }
+                credential: { type: object }
+      responses:
+        '200':
+          description: 已登录或资料已保存。App 登录响应含 token，Web 登录使用 Cookie。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '204':
+          description: 操作已完成
+        default: { $ref: '#/components/responses/Error' }
+  /passkeys/bridge:
+    post:
+      operationId: beginAppBrowserPasskey
+      description: 为 App 浏览器交接绑定 verifier 的 SHA-256 十六进制摘要。
+      security: [{}, { AppSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode, proof]
+              properties:
+                mode: { enum: [login, second, reauth, register] }
+                proof: { $ref: '#/components/schemas/VerificationToken' }
+                attempt: { type: string }
+                label: { type: string }
+      responses:
+        '200':
+          description: 短时页面凭据
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket]
+                properties:
+                  ticket: { $ref: '#/components/schemas/VerificationToken' }
+        default: { $ref: '#/components/responses/Error' }
+  /passkeys/bridge/result:
+    post:
+      operationId: redeemAppBrowserPasskey
+      description: 发起端凭原 verifier 兑换已完成的浏览器验证结果。
+      security: [{}, { AppSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket, verifier]
+              properties:
+                ticket: { $ref: '#/components/schemas/VerificationToken' }
+                verifier: { $ref: '#/components/schemas/VerificationToken' }
+      responses:
+        '200':
+          description: 已登录或资料已保存。App 登录响应含 token，Web 登录使用 Cookie。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '202':
+          description: 等待用户操作
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending]
+                properties:
+                  pending: { const: true }
+        '204':
+          description: 操作已完成
+        default: { $ref: '#/components/responses/Error' }
+  /summary:
+    get:
+      operationId: inventorySummary
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+      responses:
+        '200':
+          description: 当前范围的库存与 7 个业务日过账统计
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Summary' }
+        default: { $ref: '#/components/responses/Error' }
+  /warehouses:
+    get:
+      operationId: listWarehouses
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 仓库列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Warehouse' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createWarehouse
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /warehouses/{id}:
+    put:
+      operationId: updateWarehouse
+      description: 管理员编辑仓库名称与地址，编码保持稳定。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseInput' }
+      responses:
+        '200': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /products:
+    get:
+      operationId: listProducts
+      parameters:
+        - in: query
+          name: barcode
+          description: 精确且区分大小写地匹配商品档案中的条码字段
+          schema: { type: string, maxLength: 100 }
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 当前组织商品和 SKU
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Product' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createProduct
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /products/{id}:
+    get:
+      operationId: getProductProfile
+      description: 使用任一 SKU ID 查询商品档案与全部规格。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: 商品及规格
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item, variants]
+                properties:
+                  item: { $ref: '#/components/schemas/Product' }
+                  variants: { type: array, items: { $ref: '#/components/schemas/Variant' } }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: updateProduct
+      description: 管理员编辑商品。已有库存流水后保留基本单位。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductInput' }
+      responses:
+        '200': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /suppliers:
+    get:
+      operationId: listSuppliers
+      description: 日期筛选按入库业务日。欠款为当前仓库范围内的余额。
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierPage' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createSupplier
+      description: 管理员新增供应商。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /suppliers/{id}:
+    put:
+      operationId: updateSupplier
+      description: 管理员编辑供应商。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierInput' }
+      responses:
+        '200': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /suppliers/{id}/receiving-accounts:
+    get:
+      operationId: listSupplierReceivingAccounts
+      description: 管理员读取供应商收款资料与档案版本。码内容为不透明文本。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: 供应商收款资料
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, accounts]
+                properties:
+                  version: { type: integer, minimum: 1 }
+                  accounts: { $ref: '#/components/schemas/ReceivingAccounts' }
+        default: { $ref: '#/components/responses/Error' }
+  /finance/settlements:
+    post:
+      operationId: postSupplierSettlement
+      description: 管理员登记已在外部完成的付款，按业务日期和单号分摊。服务端重新核对权限、收款资料版本和未付余额，在一个事务内记账。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SettlementInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /finance:
+    get:
+      operationId: getFinanceReport
+      description: 按组织时区统计最长 366 个业务日，默认当天。库存价值和应付余额为当前值。
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FinanceReport' }
+        default: { $ref: '#/components/responses/Error' }
+  /finance/receipt-statement:
+    get:
+      operationId: getSupplierReceiptStatement
+      description: 按供应商、仓库与入库业务日汇总仍有效的入库单。按 SKU 和单价合并数量，累计原单行金额，付款余额为查询时现值。指定 paper 时返回同口径的 HTML 预览。
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - { in: query, name: supplierId, required: true, schema: { $ref: '#/components/schemas/ID' } }
+        - { in: query, name: from, required: true, schema: { type: string, format: date } }
+        - { in: query, name: to, required: true, schema: { type: string, format: date } }
+        - { in: query, name: paper, schema: { enum: [continuous, a4] } }
+      responses:
+        '200':
+          description: 结构化汇总或打印预览
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ReceiptStatement'
+                  - $ref: '#/components/schemas/PrintableDocument'
+        default: { $ref: '#/components/responses/Error' }
+  /clock:
+    get:
+      operationId: serverClock
+      responses:
+        '200':
+          description: 服务器时刻与组织当天日期
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [serverTime, today, timezone]
+                properties:
+                  serverTime: { type: string, format: date-time }
+                  today: { type: string, format: date }
+                  timezone: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /inventory:
+    get:
+      operationId: listLots
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - in: query
+          name: skuId
+          schema: { $ref: '#/components/schemas/ID' }
+        - in: query
+          name: supplierId
+          schema: { $ref: '#/components/schemas/ID' }
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 仍有可用数量的入库批次
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/InventoryLot' } }
+        default: { $ref: '#/components/responses/Error' }
+  /documents:
+    get:
+      operationId: listDocuments
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - in: query
+          name: supplierId
+          schema: { $ref: '#/components/schemas/ID' }
+        - in: query
+          name: type
+          schema: { enum: [receipt, shipment, reversal] }
+        - in: query
+          name: outstanding
+          schema: { const: 'true' }
+        - in: query
+          name: withSupplier
+          schema: { const: 'true' }
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 从新到旧的已过账单据及流水
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Document' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: postDocument
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Posting' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /documents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    get:
+      operationId: getDocument
+      responses:
+        '200':
+          description: 单据、来源明细及修改记录
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: amendDocument
+      description: 更正备注、到期日、明细价格及自定义字段。数量与来源由冲销更正。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AmendmentInput' }
+      responses:
+        '200': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /documents/{id}/reverse:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    post:
+      operationId: reverseDocument
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [note]
+              additionalProperties: false
+              properties:
+                note: { type: string, minLength: 1, maxLength: 600 }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /documents/{id}/print:
+    get:
+      operationId: printDocument
+      description: 返回与单据权限相同的标准打印表单。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - { in: query, name: paper, schema: { enum: [continuous, a4], default: continuous } }
+        - { in: query, name: prices, schema: { type: boolean, default: true } }
+        - { in: query, name: fields, schema: { type: boolean, default: true } }
+        - { in: query, name: signature, schema: { type: boolean, default: true } }
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PrintableDocument' }
+        default: { $ref: '#/components/responses/Error' }
+  /documents/{id}/payments:
+    get:
+      operationId: listSupplierPayments
+      description: 按原入库单的仓库授权查看付款和冲销记录。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentPage' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: postSupplierPayment
+      description: 管理员按入库单登记部分或全部付款。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PaymentInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /documents/{id}/payments/{payment}/reverse:
+    post:
+      operationId: reverseSupplierPayment
+      description: 管理员冲销付款，追加关联原付款的负金额记录。
+      parameters:
+        - $ref: '#/components/parameters/ID'
+        - $ref: '#/components/parameters/PaymentID'
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReversalInput' }
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /users:
+    get:
+      operationId: listUsers
+      security: [{ WebSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 成员列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/User' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createUser
+      security: [{ WebSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/UserInput'
+                - required: [username, password]
+                  properties:
+                    username: { type: string, minLength: 2, maxLength: 64 }
+                    password: { type: string, minLength: 12, maxLength: 128 }
+              unevaluatedProperties: false
+      responses:
+        '201': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    put:
+      operationId: updateUser
+      security: [{ WebSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - in: header
+          name: If-Match
+          required: true
+          schema: { type: string, pattern: '^"[0-9]+"$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/UserInput'
+                - required: [active]
+              unevaluatedProperties: false
+      responses:
+        '200': { $ref: '#/components/responses/WriteResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /audit:
+    get:
+      operationId: listAudit
+      security: [{ WebSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 组织审计记录
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Audit' } }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    AppSession: { type: http, scheme: bearer }
+    WebSession: { type: apiKey, in: cookie, name: __Host-swifterp_session }
+  parameters:
+    ID: { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/ID' } }
+    Warehouse: { in: query, name: warehouseId, schema: { $ref: '#/components/schemas/ID' } }
+    PaymentID: { in: path, name: payment, required: true, schema: { $ref: '#/components/schemas/ID' } }
+    From: { in: query, name: from, schema: { type: string, format: date } }
+    To: { in: query, name: to, schema: { type: string, format: date } }
+    IfMatch: { in: header, name: If-Match, required: true, schema: { type: string, pattern: '^"[0-9]+"$' } }
+    Search: { in: query, name: q, schema: { type: string, maxLength: 240 } }
+    After: { in: query, name: after, schema: { type: string, maxLength: 64 } }
+    Limit: { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+    Idempotency:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{12,100}$' }
+  responses:
+    SecondFactorRequired:
+      description: 密码已通过，等待第二步。此时不签发正式会话。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [attempt, methods]
+            properties:
+              attempt: { $ref: '#/components/schemas/VerificationToken' }
+              methods: { type: array, items: { enum: [totp, recovery, passkey] } }
+    ServerSettings:
+      description: 正在使用及已保存的服务端配置
+      headers:
+        ETag: { schema: { type: string } }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [current, saved, origin, rpId, restartRequired, version]
+            properties:
+              current: { $ref: '#/components/schemas/ServerSettingsInput' }
+              saved: { $ref: '#/components/schemas/ServerSettingsInput' }
+              origin: { type: string, format: uri, description: 正在使用的浏览器访问地址 }
+              rpId: { type: string, description: 正在使用的 Passkey 域名，未启用时为空 }
+              restartRequired: { type: boolean }
+              version: { type: string }
+    Error:
+      description: 带可定位请求编号的错误
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    WriteResult:
+      description: 实际创建或修改的记录，原请求重试返回同一结果
+      headers:
+        ETag: { description: 资源版本, schema: { type: string } }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id]
+            properties:
+              id: { $ref: '#/components/schemas/ID' }
+              number: { type: string }
+              version: { type: integer, minimum: 1 }
+  schemas:
+    VerificationToken: { type: string, pattern: '^[0-9a-f]{64}$' }
+    AccountProfile:
+      type: object
+      required: [user, mfa, totp, recoveryRemaining, passkeyAvailable, rpId, passkeys]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        mfa: { type: boolean }
+        totp: { type: boolean }
+        recoveryRemaining: { type: integer, minimum: 0 }
+        passkeyAvailable: { type: boolean }
+        rpId: { type: string }
+        passkeys: { type: array, items: { $ref: '#/components/schemas/PasskeyEntry' } }
+    PasskeyEntry:
+      type: object
+      required: [id, label, createdAt, usedAt, usable]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        createdAt: { type: integer, minimum: 0 }
+        usedAt: { type: integer, minimum: 0 }
+        usable: { type: boolean, description: 该凭据是否可用于当前服务端 Passkey 域名 }
+    ServerSettingsInput:
+      type: object
+      required: [port, origin, databasePath, configPath]
+      properties:
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        origin: { type: string, description: 配置的浏览器访问地址，留空时使用本机地址 }
+        databasePath: { type: string }
+        configPath: { type: string }
+    ID: { type: string, minLength: 32, maxLength: 51 }
+    TextID: { type: string, maxLength: 51 }
+    Quantity: { type: string, pattern: '^-?[0-9]+(\.[0-9]{1,3})?$' }
+    Money: { type: string, pattern: '^-?[0-9]+\.[0-9]{2}$' }
+    MoneyOrEmpty: { type: string, pattern: '^(-?[0-9]+\.[0-9]{2})?$' }
+    PriceInput: { type: string, pattern: '^([0-9]{1,11}(\.[0-9]{1,2})?)?$' }
+    DateOrEmpty: { anyOf: [{ type: string, format: date }, { const: '' }] }
+    CustomFields:
+      type: array
+      maxItems: 16
+      items:
+        type: object
+        required: [name, type, value]
+        additionalProperties: false
+        properties:
+          name: { type: string, minLength: 1, maxLength: 96 }
+          type: { enum: [text, date, switch, select] }
+          value: { type: string, maxLength: 600 }
+          options: { type: array, maxItems: 20, items: { type: string, maxLength: 96 } }
+    Role: { enum: [admin, operator, viewer] }
+    Error:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        requestId: { type: string }
+    Page:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array }
+        nextCursor: { type: string }
+    Login:
+      type: object
+      required: [username, password, client]
+      additionalProperties: false
+      properties:
+        username: { type: string, minLength: 2, maxLength: 64 }
+        password: { type: string, minLength: 1, maxLength: 128 }
+        client: { enum: [app, web] }
+    UserInput:
+      type: object
+      required: [name, role]
+      properties:
+        name: { type: string, maxLength: 240 }
+        role: { $ref: '#/components/schemas/Role' }
+        warehouseId: { $ref: '#/components/schemas/TextID' }
+        password: { type: string, maxLength: 128 }
+        active: { type: boolean }
+    User:
+      type: object
+      required: [id, username, name, role, warehouseId, active, version]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        username: { type: string }
+        name: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        warehouseId: { $ref: '#/components/schemas/TextID' }
+        active: { type: boolean }
+        version: { type: integer, minimum: 1 }
+    Session:
+      type: object
+      required: [user, organizationId, organizationName, timezone]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        organizationId: { $ref: '#/components/schemas/ID' }
+        organizationName: { type: string }
+        timezone: { type: string }
+        token: { type: string, description: 仅应用登录返回 }
+    WarehouseInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 240 }
+        address: { type: string, maxLength: 600 }
+    Warehouse:
+      type: object
+      required: [id, code, name, address, version]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        code: { type: string, pattern: '^WH[0-9]{12}$' }
+        name: { type: string }
+        address: { type: string }
+        version: { type: integer, minimum: 1 }
+    VariantInput:
+      type: object
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/TextID' }
+        specification: { type: string, maxLength: 180 }
+        barcode: { type: string, maxLength: 100 }
+    Variant:
+      type: object
+      required: [id, code, specification, barcode]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        code: { type: string, pattern: '^[0-9]{12}$' }
+        specification: { type: string }
+        barcode: { type: string }
+    ProductInput:
+      type: object
+      required: [name, unit, variants]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 240 }
+        unit: { type: string, maxLength: 48 }
+        productBarcode: { type: string, maxLength: 100, description: 商品通用码，匹配该商品的所有规格。 }
+        variants: { type: array, minItems: 1, maxItems: 50, items: { $ref: '#/components/schemas/VariantInput' } }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+        receiptFields: { $ref: '#/components/schemas/CustomFields' }
+        serialLabel: { type: string, maxLength: 96, description: 开启入库逐件录码时填写按件码名称，空值按数量入库。 }
+    Product:
+      type: object
+      required: [id, productId, code, name, unit, specification, barcode, productBarcode, customFields, receiptFields, serialLabel, version]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        productId: { $ref: '#/components/schemas/ID' }
+        code: { type: string, pattern: '^[0-9]{12}$' }
+        name: { type: string }
+        unit: { type: string }
+        specification: { type: string }
+        barcode: { type: string }
+        productBarcode: { type: string }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+        receiptFields: { $ref: '#/components/schemas/CustomFields' }
+        serialLabel: { type: string }
+        version: { type: integer, minimum: 1 }
+    InventoryLot:
+      type: object
+      required: [id, warehouseId, warehouse, skuId, code, name, specification, unit, quantity, stockValue, priced, serialLabel, serial, supplierId, supplier, receiptId, receiptNumber, businessDate]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        warehouseId: { $ref: '#/components/schemas/ID' }
+        warehouse: { type: string }
+        skuId: { $ref: '#/components/schemas/ID' }
+        code: { type: string, pattern: '^[0-9]{12}$' }
+        name: { type: string }
+        specification: { type: string }
+        unit: { type: string }
+        quantity: { $ref: '#/components/schemas/Quantity' }
+        stockValue: { $ref: '#/components/schemas/Money' }
+        priced: { type: boolean }
+        serialLabel: { type: string }
+        serial: { type: string }
+        supplierId: { $ref: '#/components/schemas/TextID' }
+        supplier: { type: string }
+        receiptId: { $ref: '#/components/schemas/ID' }
+        receiptNumber: { type: string }
+        businessDate: { type: string, format: date }
+    Posting:
+      type: object
+      required: [type, warehouseId, lines]
+      additionalProperties: false
+      properties:
+        type: { enum: [receipt, shipment] }
+        warehouseId: { $ref: '#/components/schemas/ID' }
+        note: { type: string, maxLength: 600 }
+        supplierId: { $ref: '#/components/schemas/TextID' }
+        businessDate: { $ref: '#/components/schemas/DateOrEmpty' }
+        dueDate: { $ref: '#/components/schemas/DateOrEmpty' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/PostingLine' }
+      allOf:
+        - if: { properties: { type: { const: receipt } } }
+          then: { properties: { lines: { items: { required: [skuId] } } } }
+          else: { properties: { lines: { items: { required: [sourceLineId] } } } }
+    PostingLine:
+      type: object
+      required: [quantity]
+      additionalProperties: false
+      oneOf:
+        - required: [skuId]
+        - required: [sourceLineId]
+      properties:
+        skuId: { $ref: '#/components/schemas/ID' }
+        sourceLineId: { $ref: '#/components/schemas/ID' }
+        serial: { type: string, maxLength: 120, description: 按件商品入库必填且数量为 1。出库从来源批次读取按件码。 }
+        quantity: { type: string, pattern: '^[0-9]{1,10}(\.[0-9]{1,3})?$' }
+        unitPrice: { $ref: '#/components/schemas/PriceInput' }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+    Document:
+      type: object
+      required: [id, number, type, warehouseId, warehouse, note, businessDate, postedAt, actor, reversesId, reversedById, supplierId, supplier, dueDate, amount, paid, outstanding, currency, version, lines]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        number: { type: string }
+        type: { enum: [receipt, shipment, reversal] }
+        warehouseId: { $ref: '#/components/schemas/ID' }
+        warehouse: { type: string }
+        note: { type: string }
+        businessDate: { type: string, format: date }
+        postedAt: { type: string, format: date-time }
+        actor: { type: string }
+        reversesId: { $ref: '#/components/schemas/TextID' }
+        reversedById: { $ref: '#/components/schemas/TextID' }
+        supplierId: { $ref: '#/components/schemas/TextID' }
+        supplier: { type: string }
+        dueDate: { $ref: '#/components/schemas/DateOrEmpty' }
+        amount: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        paid: { $ref: '#/components/schemas/Money' }
+        outstanding: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        currency: { const: CNY }
+        version: { type: integer, minimum: 1 }
+        lines: { type: array, items: { $ref: '#/components/schemas/DocumentLine' } }
+        amendments: { type: array, items: { $ref: '#/components/schemas/Amendment' } }
+        relatedShipments:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [id, number, businessDate, reversed]
+            properties:
+              id: { $ref: '#/components/schemas/ID' }
+              number: { type: string }
+              businessDate: { type: string, format: date }
+              reversed: { type: boolean }
+    DocumentLine:
+      type: object
+      required: [id, skuId, code, name, unit, quantity, balanceAfter, unitPrice, amount, stockValueChange, costKnown, customFields, serialLabel, serial, sourceLineId, sourceDocumentId, sourceNumber, sourceSupplier, reversesLineId]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        skuId: { $ref: '#/components/schemas/ID' }
+        code: { type: string }
+        name: { type: string }
+        unit: { type: string }
+        quantity: { $ref: '#/components/schemas/Quantity' }
+        balanceAfter: { $ref: '#/components/schemas/Quantity' }
+        unitPrice: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        amount: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        stockValueChange: { $ref: '#/components/schemas/Money' }
+        costKnown: { type: boolean }
+        serialLabel: { type: string }
+        serial: { type: string }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+        sourceLineId: { $ref: '#/components/schemas/TextID' }
+        sourceDocumentId: { $ref: '#/components/schemas/TextID' }
+        sourceNumber: { type: string }
+        sourceSupplier: { type: string }
+        reversesLineId: { $ref: '#/components/schemas/TextID' }
+    AmendmentInput:
+      type: object
+      required: [reason, lines]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 240 }
+        note: { type: string, maxLength: 600 }
+        dueDate: { $ref: '#/components/schemas/DateOrEmpty' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            required: [id, unitPrice, customFields]
+            additionalProperties: false
+            properties:
+              id: { $ref: '#/components/schemas/ID' }
+              unitPrice: { $ref: '#/components/schemas/PriceInput' }
+              customFields: { $ref: '#/components/schemas/CustomFields' }
+    Amendment:
+      type: object
+      required: [version, actor, reason, amendedAt]
+      properties:
+        version: { type: integer, minimum: 2 }
+        actor: { type: string }
+        reason: { type: string }
+        amendedAt: { type: string, format: date-time }
+    SupplierInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 240 }
+        contact: { type: string, maxLength: 120 }
+        phone: { type: string, maxLength: 80 }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+        receivingAccounts: { $ref: '#/components/schemas/ReceivingAccounts' }
+        note: { type: string, maxLength: 600 }
+    Supplier:
+      type: object
+      required: [id, code, name, contact, phone, note, version, outstanding, customFields]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        code: { type: string }
+        name: { type: string }
+        contact: { type: string }
+        phone: { type: string }
+        customFields: { $ref: '#/components/schemas/CustomFields' }
+        note: { type: string }
+        version: { type: integer, minimum: 1 }
+        outstanding: { $ref: '#/components/schemas/Money' }
+    SupplierPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Supplier' } }
+    ReceivingAccounts:
+      type: array
+      maxItems: 12
+      items:
+        type: object
+        required: [method, name]
+        additionalProperties: false
+        properties:
+          method: { enum: [bank, wechat, alipay, unionpay] }
+          name: { type: string, maxLength: 180 }
+          account: { type: string, maxLength: 180 }
+          bank: { type: string, maxLength: 240 }
+          qr: { type: string, maxLength: 1024 }
+          default: { type: boolean }
+          disabled: { type: boolean }
+    SettlementInput:
+      type: object
+      required: [supplierId, documentIds, method, amount]
+      additionalProperties: false
+      dependentRequired:
+        accountIndex: [supplierVersion]
+      properties:
+        supplierId: { $ref: '#/components/schemas/ID' }
+        warehouseId: { $ref: '#/components/schemas/TextID' }
+        documentIds: { type: array, minItems: 1, maxItems: 50, uniqueItems: true, items: { $ref: '#/components/schemas/ID' } }
+        method: { enum: [bank, wechat, alipay, unionpay, cash, other] }
+        amount: { $ref: '#/components/schemas/PriceInput' }
+        reference: { type: string, maxLength: 120 }
+        note: { type: string, maxLength: 600 }
+        accountIndex: { type: integer, minimum: 0, maximum: 11 }
+        supplierVersion: { type: integer, minimum: 1 }
+    PaymentInput:
+      type: object
+      required: [amount, method]
+      additionalProperties: false
+      properties:
+        method: { enum: [bank, wechat, alipay, unionpay, cash, other] }
+        amount: { $ref: '#/components/schemas/PriceInput' }
+        reference: { type: string, maxLength: 120 }
+        note: { type: string, maxLength: 600 }
+        businessDate: { $ref: '#/components/schemas/DateOrEmpty' }
+    Payment:
+      type: object
+      required: [id, amount, method, reference, note, businessDate, postedAt, settlementNumber, receivingName, receivingTail, reversesId, reversedById]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        method: { enum: [bank, wechat, alipay, unionpay, cash, other] }
+        amount: { $ref: '#/components/schemas/Money' }
+        reference: { type: string }
+        note: { type: string }
+        businessDate: { type: string, format: date }
+        postedAt: { type: string, format: date-time }
+        settlementNumber: { type: string }
+        receivingName: { type: string }
+        receivingTail: { type: string }
+        reversesId: { $ref: '#/components/schemas/TextID' }
+        reversedById: { $ref: '#/components/schemas/TextID' }
+    PaymentPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Payment' } }
+    ReversalInput:
+      type: object
+      required: [note]
+      additionalProperties: false
+      properties:
+        note: { type: string, minLength: 1, maxLength: 600 }
+    ReceiptStatement:
+      type: object
+      required: [organization, supplier, warehouse, from, to, documents, items, unpriced, amount, paid, outstanding, lines]
+      properties:
+        organization: { type: string }
+        supplier: { type: string }
+        warehouse: { type: string }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        documents: { type: integer, minimum: 0 }
+        items: { type: integer, minimum: 0 }
+        unpriced: { type: integer, minimum: 0 }
+        amount: { $ref: '#/components/schemas/Money' }
+        paid: { $ref: '#/components/schemas/Money' }
+        outstanding: { $ref: '#/components/schemas/Money' }
+        lines:
+          type: array
+          maxItems: 2000
+          items:
+            type: object
+            required: [code, name, unit, quantity, unitPrice, amount]
+            properties:
+              code: { type: string, pattern: '^[0-9]{12}$' }
+              name: { type: string }
+              unit: { type: string }
+              quantity: { type: string }
+              unitPrice: { $ref: '#/components/schemas/MoneyOrEmpty' }
+              amount: { $ref: '#/components/schemas/MoneyOrEmpty' }
+    PrintableDocument:
+      type: object
+      required: [title, html]
+      properties:
+        title: { type: string }
+        html: { type: string }
+    FinanceReport:
+      type: object
+      required: [currency, from, to, today, timezone, updatedAt, stockValue, unpricedBalances, outstanding, days, totals]
+      properties:
+        currency: { const: CNY }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        today: { type: string, format: date }
+        timezone: { type: string }
+        updatedAt: { type: string, format: date-time }
+        stockValue: { $ref: '#/components/schemas/Money' }
+        unpricedBalances: { type: integer, minimum: 0 }
+        outstanding: { $ref: '#/components/schemas/Money' }
+        totals: { $ref: '#/components/schemas/FinancialDay' }
+        days: { type: array, items: { $ref: '#/components/schemas/FinancialDay' } }
+    FinancialDay:
+      type: object
+      required: [date, receipts, shipments, shipmentCost, grossProfit, payments, unpricedReceipts, incompleteShipments]
+      properties:
+        date: { $ref: '#/components/schemas/DateOrEmpty' }
+        receipts: { $ref: '#/components/schemas/Money' }
+        shipments: { $ref: '#/components/schemas/Money' }
+        shipmentCost: { $ref: '#/components/schemas/Money' }
+        grossProfit: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        payments: { $ref: '#/components/schemas/Money' }
+        unpricedReceipts: { type: integer, minimum: 0 }
+        incompleteShipments: { type: integer, minimum: 0 }
+    Audit:
+      type: object
+      required: [id, action, targetId, actor, requestId, outcome, occurredAt]
+      properties:
+        id: { $ref: '#/components/schemas/ID' }
+        action: { type: string }
+        targetId: { $ref: '#/components/schemas/TextID' }
+        actor: { type: string }
+        requestId: { type: string }
+        outcome: { enum: [success, denied] }
+        occurredAt: { type: string, format: date-time }
+    Summary:
+      type: object
+      required: [products, warehouses, stocked, today, updatedAt, activity]
+      properties:
+        products: { type: integer, minimum: 0 }
+        warehouses: { type: integer, minimum: 0 }
+        stocked: { type: integer, minimum: 0 }
+        today: { type: integer, minimum: 0 }
+        updatedAt: { type: string, format: date-time }
+        activity:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items:
+            type: object
+            required: [date, receipts, shipments]
+            properties:
+              date: { type: string, format: date }
+              receipts: { type: integer, minimum: 0 }
+              shipments: { type: integer, minimum: 0 }

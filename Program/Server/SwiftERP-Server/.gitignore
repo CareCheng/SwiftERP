@@ -1,0 +1,10 @@
+# Go/React 工程产物和本地运行状态
+/bin/
+/coverage/
+/data/
+/web/node_modules/
+/web/dist/
+/web/coverage/
+/web/.vite/
+*.test
+*.prof

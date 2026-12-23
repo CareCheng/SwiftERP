@@ -1,0 +1,27 @@
+name: swifterp-build
+services:
+  builder:
+    image: swifterp-builder:linux-amd64
+    platform: linux/amd64
+    build:
+      context: .
+      network: host
+      entitlements: [network.host]
+    init: true
+    restart: "no"
+    network_mode: host
+    user: "${SWIFTERP_UID:?}:${SWIFTERP_GID:?}"
+    command: ["sleep", "infinity"]
+    working_dir: /work
+    environment:
+      HOME: /work/Docker/Builder/home
+      GOMODCACHE: /work/Docker/Builder/go
+      GOCACHE: /work/Docker/Builder/cache/go
+      GOPROXY: https://proxy.golang.org,direct
+      CARGO_HOME: /work/Docker/Builder/cargo
+      npm_config_cache: /work/Docker/Builder/npm
+      HTTP_PROXY:
+      HTTPS_PROXY:
+      NO_PROXY:
+    volumes:
+      - ../../..:/work

@@ -1,0 +1,11 @@
+{
+  "name": "swifterp-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "frontend": "npm --prefix ../../Server/SwiftERP-Server/web run build -- --mode desktop --outDir ../../../Computer/SwiftERP/dist --emptyOutDir",
+    "build": "tauri build",
+    "dev": "tauri dev"
+  },
+  "devDependencies": { "@tauri-apps/cli": "2.13.1" }
+}

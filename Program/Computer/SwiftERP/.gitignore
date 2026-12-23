@@ -1,0 +1,8 @@
+# React、Cargo 与 Tauri 生成物
+/node_modules/
+/dist/
+/coverage/
+/.vite/
+/target/
+/src-tauri/target/
+/src-tauri/gen/schemas/

@@ -1,0 +1,9 @@
+# Gradle、Android Studio 与本机签名输入
+/.gradle/
+/.kotlin/
+build/
+.cxx/
+/local.properties
+/keystore.properties
+*.jks
+*.keystore

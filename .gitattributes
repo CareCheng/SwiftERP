@@ -1,0 +1,23 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.gif -text
+*.webp -text
+*.ico -text
+*.icns -text
+*.pdf -text
+*.zip -text
+*.jar -text
+*.gz -text
+*.7z -text
+*.exe -text
+*.dll -text
+*.so -text
+*.dylib -text
+*.a -text
+*.apk -text
+*.aab -text
+*.ipa -text

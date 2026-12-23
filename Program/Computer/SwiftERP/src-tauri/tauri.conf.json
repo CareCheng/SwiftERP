@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SwiftERP",
+  "identifier": "com.swifterp.desktop",
+  "version": "0.1.0",
+  "build": {
+    "beforeDevCommand": "npm run frontend",
+    "beforeBuildCommand": "npm run frontend",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "SwiftERP", "width": 1280, "height": 820, "minWidth": 700, "minHeight": 540 }],
+    "security": { "csp": "default-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" }
+  },
+  "bundle": { "active": true, "targets": "all", "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"] }
+}

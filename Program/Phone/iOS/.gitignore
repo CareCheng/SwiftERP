@@ -1,0 +1,10 @@
+# Xcode/SwiftPM 生成物、开发者状态和签名描述文件
+/DerivedData/
+/.build/
+/build/
+xcuserdata/
+*.xcuserstate
+*.xcarchive/
+*.xcresult/
+*.mobileprovision
+*.provisionprofile
