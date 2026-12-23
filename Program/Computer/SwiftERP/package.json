@@ -1,6 +1,6 @@
 {
   "name": "swifterp-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "scripts": {
     "frontend": "npm --prefix ../../Server/SwiftERP-Server/web run build -- --mode desktop --outDir ../../../Computer/SwiftERP/dist --emptyOutDir",

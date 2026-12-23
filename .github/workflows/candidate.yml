@@ -1,0 +1,314 @@
+name: Build and publish candidate
+
+on:
+  push:
+    tags:
+      - 'v*-rc.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-${{ github.ref }}
+
+env:
+  NODE_VERSION: '24.23.0'
+  RUST_VERSION: '1.95.0'
+
+jobs:
+  server-web:
+    name: Server and Web (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: Program/Server/SwiftERP-Server
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check candidate version
+        run: |
+          version="$(jq -er .version web/package.json)"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]
+          test "${GITHUB_REF_NAME%-rc.*}" = "v$version"
+          test "$(jq -er .version "$GITHUB_WORKSPACE/Program/Computer/SwiftERP/src-tauri/tauri.conf.json")" = "$version"
+          grep -Fq "versionName = \"$version\"" "$GITHUB_WORKSPACE/Program/Phone/Android/app/build.gradle.kts"
+          grep -Fq "MARKETING_VERSION = $version;" "$GITHUB_WORKSPACE/Program/Phone/iOS/SwiftERP.xcodeproj/project.pbxproj"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: Program/Server/SwiftERP-Server/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: Program/Server/SwiftERP-Server/web/package-lock.json
+      - name: Test backend and build Web
+        run: |
+          go test -race ./...
+          go vet ./...
+          npm --prefix web ci
+          npm --prefix web run build
+      - name: Build server packages and smoke test both layouts
+        run: |
+          export CGO_ENABLED=0
+          work="$RUNNER_TEMP/server"
+          mkdir -p "$work"/{embedded,external/web,licenses/go} "$RUNNER_TEMP/candidates"
+          go build -mod=readonly -trimpath -tags embed -o "$work/embedded/swifterp" ./cmd/swifterp
+          go build -mod=readonly -trimpath -o "$work/external/swifterp" ./cmd/swifterp
+          cp -R web/dist/. "$work/external/web/"
+          cp "$(go env GOROOT)/LICENSE" "$work/licenses/go/Go-LICENSE"
+          shopt -s nullglob
+          go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/swifterp |
+            sort -u | while read -r module directory; do
+              if [[ -z "$module" ]]; then continue; fi
+              target="$work/licenses/go/$module"
+              mkdir -p "$target"
+              for notice in "$directory"/{LICENSE,LICENCE,COPYING,NOTICE,PATENTS}*; do
+                if [[ -f "$notice" ]]; then cp "$notice" "$target/"; fi
+              done
+            done
+          for layout in embedded external; do
+            cp "$GITHUB_WORKSPACE/LICENSE" "$work/$layout/"
+            cp -R "$work/licenses" "$work/$layout/"
+            (
+              state="$(mktemp -d)"
+              cd "$state"
+              "$work/$layout/swifterp" serve -config "$state/server.json" \
+                -listen 127.0.0.1:18080 -origin http://127.0.0.1:18080 -dev-http > server.log 2>&1 &
+              pid=$!
+              trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+              if ! curl -fsS --retry 15 --retry-delay 1 --retry-connrefused \
+                http://127.0.0.1:18080/api/v1/health > health.json; then
+                cat server.log
+                exit 1
+              fi
+              jq -e '.service == "SwiftERP" and .apiVersion == 1' health.json
+              curl -fsS http://127.0.0.1:18080/ > index.html
+              grep -Fq '<title>SwiftERP</title>' index.html
+            )
+            tar -czf "$RUNNER_TEMP/candidates/SwiftERP-server-linux-amd64-$layout.tar.gz" -C "$work/$layout" .
+          done
+          cp "$GITHUB_WORKSPACE/LICENSE" web/dist/
+          tar -czf "$RUNNER_TEMP/candidates/SwiftERP-web.tar.gz" -C web/dist .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate-server-web
+          path: ${{ runner.temp }}/candidates/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  desktop:
+    name: Desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bundle: deb
+          - platform: windows-amd64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+          - platform: macos-universal
+            runner: macos-26
+            target: universal-apple-darwin
+            bundle: app
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            Program/Server/SwiftERP-Server/web/package-lock.json
+            Program/Computer/SwiftERP/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Install Rust and build desktop package
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          if [[ "$TARGET" == universal-apple-darwin ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add "$TARGET"
+          fi
+          npm --prefix Program/Server/SwiftERP-Server/web ci
+          npm --prefix Program/Computer/SwiftERP ci
+          npm --prefix Program/Computer/SwiftERP run build -- --target "$TARGET" --bundles "$BUNDLE" -- --locked
+      - name: Test desktop routes
+        if: runner.os == 'Linux'
+        working-directory: Program/Computer/SwiftERP/src-tauri
+        run: cargo test --locked --release --target x86_64-unknown-linux-gnu
+      - name: Stage desktop package
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLE: ${{ matrix.bundle }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          desktop=Program/Computer/SwiftERP
+          bundle_dir="$desktop/src-tauri/target/$TARGET/release/bundle"
+          mkdir -p dist/package dist/candidates
+          cp LICENSE "$desktop/dist/THIRD-PARTY-WEB.md" dist/package/
+          cargo metadata --manifest-path "$desktop/src-tauri/Cargo.toml" --locked --format-version 1 > dist/crates.json
+          python - <<'PY'
+          import json
+          import shutil
+          from pathlib import Path
+
+          metadata = json.loads(Path('dist/crates.json').read_text(encoding='utf-8'))
+          for crate in metadata['packages']:
+              if crate['source'] is None:
+                  continue
+              directory = Path(crate['manifest_path']).parent
+              notices = {
+                  path for path in directory.iterdir()
+                  if path.is_file() and path.name.upper().startswith(
+                      ('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'PATENTS')
+                  )
+              }
+              if crate['license_file']:
+                  notices.add(directory / crate['license_file'])
+              for path in sorted(notices):
+                  target = Path('dist/package/licenses/rust', crate['name'], crate['version'], path.name)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(path, target)
+          PY
+          if [[ "$BUNDLE" == app ]]; then
+            app="$bundle_dir/macos/SwiftERP.app"
+            executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+            xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/$executable"
+            ditto "$app" dist/package/SwiftERP.app
+            ditto -c -k dist/package "dist/candidates/SwiftERP-desktop-$PLATFORM.zip"
+          else
+            if [[ "$BUNDLE" == deb ]]; then
+              cp "$bundle_dir"/deb/*.deb dist/package/
+            else
+              cp "$bundle_dir"/nsis/*.exe dist/package/
+            fi
+            cd dist/package
+            python -m zipfile -c "../candidates/SwiftERP-desktop-$PLATFORM.zip" ./*
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate-desktop-${{ matrix.platform }}
+          path: dist/candidates/SwiftERP-desktop-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  android:
+    name: Android (Release and Debug)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android SDK inputs
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
+          "$sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
+      - name: Build and package Android candidates
+        working-directory: Program/Phone/Android
+        run: |
+          ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug
+          mkdir -p "$RUNNER_TEMP/android-package" "$RUNNER_TEMP/candidates"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/android-package/SwiftERP-release-unsigned.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/android-package/SwiftERP-debug.apk"
+          cp "$GITHUB_WORKSPACE/LICENSE" "$RUNNER_TEMP/android-package/"
+          cd "$RUNNER_TEMP/android-package"
+          zip -q "$RUNNER_TEMP/candidates/SwiftERP-android.zip" ./*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate-android
+          path: ${{ runner.temp }}/candidates/SwiftERP-android.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    uses: ./.github/workflows/ios-build.yml
+
+  publish:
+    name: Publish GitHub pre-release
+    needs: [server-web, desktop, android, ios]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: candidate-*
+          path: candidates
+          merge-multiple: true
+      - name: Verify files and publish
+        working-directory: candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(
+            SwiftERP-server-linux-amd64-embedded.tar.gz
+            SwiftERP-server-linux-amd64-external.tar.gz
+            SwiftERP-web.tar.gz
+            SwiftERP-desktop-linux-amd64.zip
+            SwiftERP-desktop-windows-amd64.zip
+            SwiftERP-desktop-macos-universal.zip
+            SwiftERP-android.zip
+            SwiftERP-ios-arm64-unsigned.zip
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          files+=(SHA256SUMS)
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          本候选由 GitHub Actions 从提交 $GITHUB_SHA 构建。构建记录见 $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID。
+
+          - Server 提供 Linux x64 嵌入 Web 版、外置 Web 版，以及独立 Web 静态文件。
+          - Desktop 提供 Linux x64 DEB、Windows x64 NSIS 安装包和 macOS Universal 应用。Windows 和 macOS 包未进行发布签名或公证。
+          - Android 提供用于测试安装的 Debug APK 和待签名的 Release APK。
+          - iOS 提供面向设备的未签名应用，安装前需要使用自己的开发团队完成签名。
+
+          下载后可根据 SHA256SUMS 校验附件。
+          EOF
+          if gh release view "$GITHUB_REF_NAME" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            if jq -e '.isDraft' "$RUNNER_TEMP/release.json" > /dev/null; then
+              gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+              gh release edit "$GITHUB_REF_NAME" --notes-file "$notes" --draft=false --prerelease --latest=false
+            else
+              echo "Candidate $GITHUB_REF_NAME is already published."
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --prerelease --latest=false \
+              --title "SwiftERP $GITHUB_REF_NAME" --notes-file "$notes"
+          fi
