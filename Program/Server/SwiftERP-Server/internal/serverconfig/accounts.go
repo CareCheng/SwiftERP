@@ -28,7 +28,7 @@ func AccountKey(path string, allowCreate bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if !info.Mode().IsRegular() || !privateMode(info.Mode()) {
 		return nil, errors.New("账户密钥文件须仅允许服务账号访问")
 	}
 	key, err := os.ReadFile(path)

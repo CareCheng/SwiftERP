@@ -1,6 +1,7 @@
 # Go/React 工程产物和本地运行状态
 /bin/
 /coverage/
+/ci-candidates/
 /data/
 /web/node_modules/
 /web/dist/

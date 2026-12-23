@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod passkey;
+mod updates;
 
 use reqwest::{Client, Method, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -247,6 +248,8 @@ fn print_document(window: tauri::WebviewWindow) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::PendingUpdate::default())
         .setup(|app| {
             let directory = app.path().app_config_dir()?;
             fs::create_dir_all(&directory)?;
@@ -274,6 +277,8 @@ fn main() {
             configure_server,
             api_request,
             print_document,
+            updates::desktop_update_check,
+            updates::desktop_update_install,
             passkey::native_passkey_available,
             passkey::native_passkey,
             passkey::open_passkey_browser

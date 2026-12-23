@@ -85,6 +85,7 @@ type Settings struct {
 	Saved           Input  `json:"saved"`
 	Origin          string `json:"origin"`
 	RPID            string `json:"rpId"`
+	Managed         bool   `json:"managed"`
 	RestartRequired bool   `json:"restartRequired"`
 	Version         string `json:"version"`
 }
@@ -101,6 +102,7 @@ type Store struct {
 	saved        Config
 	running      Config
 	runningPath  string
+	managed      bool
 }
 
 func Open(anchor string) (*Store, error) {
@@ -136,8 +138,15 @@ func Open(anchor string) (*Store, error) {
 
 func (s *Store) Config() Config { return s.saved }
 
-func (s *Store) Start(config Config, webPath string) error {
-	if err := s.validatePaths(s.path, config, webPath); err != nil {
+func (s *Store) Path() string { return s.path }
+
+func (s *Store) UseManagedDatabase(path string) {
+	s.saved.Database = path
+	s.managed = true
+}
+
+func (s *Store) Start(config Config) error {
+	if err := s.validatePaths(s.path, config); err != nil {
 		return err
 	}
 	s.running, s.runningPath = config, s.path
@@ -163,7 +172,7 @@ func (s *Store) view() Settings {
 	saved := describe(s.saved, s.path)
 	origin, _ := s.running.BrowserOrigin()
 	return Settings{Current: current, Saved: saved, Origin: origin,
-		RestartRequired: current != saved, Version: s.version()}
+		Managed: s.managed, RestartRequired: current != saved, Version: s.version()}
 }
 
 func (s *Store) version() string {
@@ -177,7 +186,7 @@ func describe(c Config, path string) Input {
 	return Input{Port: port, Origin: c.Origin, DatabasePath: c.Database, ConfigPath: path}
 }
 
-func (s *Store) Save(input Input, version, webPath string, checkDB func(string) error) (Settings, error) {
+func (s *Store) Save(input Input, version string, checkDB func(string) error) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if version != s.version() {
@@ -196,6 +205,9 @@ func (s *Store) Save(input Input, version, webPath string, checkDB func(string) 
 	}
 	next := s.running
 	next.Database = relativeTo(base, strings.TrimSpace(input.DatabasePath))
+	if s.managed && next.Database != s.running.Database {
+		return Settings{}, Invalid("数据库位置由启动器管理")
+	}
 	next.Origin = strings.TrimSuffix(strings.TrimSpace(input.Origin), "/")
 	next.DevHTTP = next.Origin == "" || strings.HasPrefix(next.Origin, "http://")
 	host, _, _ := net.SplitHostPort(next.Listen)
@@ -222,7 +234,7 @@ func (s *Store) Save(input Input, version, webPath string, checkDB func(string) 
 	if next.Origin != "" {
 		next.Origin = derivedOrigin
 	}
-	if err := s.validatePaths(configPath, next, webPath); err != nil {
+	if err := s.validatePaths(configPath, next); err != nil {
 		return Settings{}, Invalid(err.Error())
 	}
 	if next.Listen != s.running.Listen {
@@ -268,33 +280,24 @@ func relativeTo(base, value string) string {
 	return filepath.Join(base, value)
 }
 
-func (s *Store) validatePaths(configPath string, config Config, webPath string) error {
-	privateFiles := []string{configPath, config.Database, SetupPath(config.Database), s.anchor, s.anchor + ".location"}
-	if config.TLSKey != "" {
-		privateFiles = append(privateFiles, config.TLSKey)
-	}
-	for _, file := range privateFiles {
-		resolved, err := canonical(file)
-		if err != nil {
-			return err
-		}
-		if webPath != "" {
-			relative, err := filepath.Rel(webPath, resolved)
-			if err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-				return errors.New("配置、数据库和密钥须放在 Web 静态资源目录之外")
-			}
-		}
-	}
+func (s *Store) validatePaths(configPath string, config Config) error {
 	if err := regularFile(configPath); err != nil {
 		return err
 	}
 	if err := regularFile(config.Database); err != nil {
 		return err
 	}
-	database, _ := canonical(config.Database)
+	database, err := canonical(config.Database)
+	if err != nil {
+		return err
+	}
 	for _, file := range []string{configPath, s.anchor, s.anchor + ".location"} {
-		resolved, _ := canonical(file)
-		if database == resolved {
+		resolved, err := canonical(file)
+		if err != nil {
+			return err
+		}
+		if database == resolved || database+".account-key" == resolved || database+".setup-key" == resolved ||
+			database+"-wal" == resolved || database+"-shm" == resolved {
 			return errors.New("数据库路径和配置文件路径须使用不同的文件")
 		}
 	}
@@ -382,6 +385,10 @@ func writeFile(path string, data []byte, replace bool) error {
 		return err
 	}
 	defer os.Remove(file.Name())
+	if err := MakePrivate(file.Name(), false); err != nil {
+		file.Close()
+		return err
+	}
 	_, err = file.Write(data)
 	if err == nil {
 		err = file.Sync()

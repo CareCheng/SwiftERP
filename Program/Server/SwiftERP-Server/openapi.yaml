@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SwiftERP API
-  version: 1.6.0
+  version: 1.7.0
 servers:
   - url: /api/v1
 security:
@@ -19,10 +19,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [service, apiVersion]
+                required: [service, apiVersion, version, schema]
                 properties:
                   service: { const: SwiftERP }
                   apiVersion: { const: 1 }
+                  version: { type: string }
+                  schema: { type: integer, minimum: 1 }
         default: { $ref: '#/components/responses/Error' }
   /setup:
     get:
@@ -84,6 +86,95 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/ServerSettings' }
         '412': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /server/update:
+    get:
+      operationId: getServerUpdate
+      security:
+        - WebSession: []
+      description: 由同源 Web 系统管理员读取启动器状态。未托管的安装返回 available=false。
+      responses:
+        '200':
+          description: 服务端更新状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available]
+                properties:
+                  available: { type: boolean }
+                  state: { enum: [idle, preparing, maintenance, failed, interrupted, complete] }
+                  version: { type: string }
+                  target: { type: string }
+                  message: { type: string }
+                  step: { type: integer, minimum: 1 }
+                  total: { type: integer, minimum: 1 }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: startServerUpdate
+      security:
+        - WebSession: []
+      description: 同源 Web 系统管理员提交已检查的升级计划，启动器接受后异步执行。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              additionalProperties: false
+              properties:
+                id: { type: string, minLength: 26, maxLength: 26 }
+      responses:
+        '202':
+          description: 接受升级计划
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state: { const: preparing }
+        '409': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /server/update/check:
+    post:
+      operationId: checkServerUpdate
+      security:
+        - WebSession: []
+      description: 同源 Web 系统管理员查看渠道最新版本、日志和预检升级路线。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel]
+              additionalProperties: false
+              properties:
+                channel: { enum: [stable, rc] }
+      responses:
+        '200':
+          description: 当前版本及适用的升级路线
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [current, latest, notes, route]
+                properties:
+                  id: { type: string }
+                  current: { type: string }
+                  latest: { type: string }
+                  notes: { type: string }
+                  problem: { type: string }
+                  route:
+                    type: array
+                    items:
+                      type: object
+                      required: [version, schema]
+                      properties:
+                        version: { type: string }
+                        schema: { type: integer, minimum: 1 }
         default: { $ref: '#/components/responses/Error' }
   /session:
     post:
@@ -947,12 +1038,13 @@ components:
         application/json:
           schema:
             type: object
-            required: [current, saved, origin, rpId, restartRequired, version]
+            required: [current, saved, origin, rpId, managed, restartRequired, version]
             properties:
               current: { $ref: '#/components/schemas/ServerSettingsInput' }
               saved: { $ref: '#/components/schemas/ServerSettingsInput' }
               origin: { type: string, format: uri, description: 正在使用的浏览器访问地址 }
               rpId: { type: string, description: 正在使用的 Passkey 域名，未启用时为空 }
+              managed: { type: boolean }
               restartRequired: { type: boolean }
               version: { type: string }
     Error:

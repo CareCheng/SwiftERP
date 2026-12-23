@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"swifterp/internal/release"
 	"sync"
 	"time"
 )
@@ -66,7 +67,7 @@ func NewHandler(db *sql.DB, origin string, secure bool, options ServerOptions) h
 		if err := db.PingContext(r.Context()); err != nil {
 			return err
 		}
-		send(w, 200, map[string]any{"service": "SwiftERP", "apiVersion": 1})
+		send(w, 200, map[string]any{"service": "SwiftERP", "apiVersion": 1, "version": release.Version, "schema": schemaVersion})
 		return nil
 	}))
 	mux.HandleFunc("POST /api/v1/session", a.handle(a.login))
@@ -187,7 +188,6 @@ func staticWeb(root fs.FS) http.HandlerFunc {
 		if requested == "index.html" {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
-		// Use the same filesystem handler for built-in and external assets.
 		http.ServeFileFS(w, r, root, requested)
 	}
 }

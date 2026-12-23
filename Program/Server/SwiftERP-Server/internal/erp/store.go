@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +18,7 @@ import (
 	_ "time/tzdata"
 
 	"golang.org/x/crypto/argon2"
-	_ "modernc.org/sqlite"
+	"swifterp/internal/dbupgrade"
 )
 
 //go:embed schema.sql
@@ -40,13 +39,10 @@ func Open(path string) (*sql.DB, error) {
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	dsn.RawQuery = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate"
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := dbupgrade.Open(path, "rw")
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
 	if err := initializeSchema(db); err != nil {
 		db.Close()
 		return nil, err
@@ -58,7 +54,7 @@ func Open(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-const schemaVersion = 6
+const schemaVersion = dbupgrade.Schema
 
 func initializeSchema(db *sql.DB) error {
 	ctx := context.Background()
@@ -79,7 +75,7 @@ func initializeSchema(db *sql.DB) error {
 		return err
 	}
 	if version != 0 || objects != 0 {
-		return fmt.Errorf("数据库结构版本 %d 与当前版本 %d 不符，请使用新的开发数据库路径", version, schemaVersion)
+		return fmt.Errorf("数据库结构版本 %d 与当前版本 %d 不符，请通过对应发行版本升级数据库", version, schemaVersion)
 	}
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
@@ -149,8 +145,7 @@ func checkDatabase(ctx context.Context, path string) error {
 	} else if err != nil {
 		return err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := dbupgrade.Open(path, "ro")
 	if err != nil {
 		return err
 	}

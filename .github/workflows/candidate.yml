@@ -1,42 +1,85 @@
-name: Build and publish candidate
+name: Build and publish SwiftERP
 
 on:
   push:
     tags:
-      - 'v*-rc.*'
+      - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: candidate-${{ github.ref }}
+  group: release-${{ github.ref }}
 
 env:
   NODE_VERSION: '24.23.0'
   RUST_VERSION: '1.95.0'
 
 jobs:
-  server-web:
-    name: Server and Web (Linux x64)
+  release-inputs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: Program/Server/SwiftERP-Server
+    outputs:
+      candidate: ${{ steps.version.outputs.candidate }}
+      server_signed: ${{ steps.version.outputs.server_signed }}
+      desktop_signed: ${{ steps.version.outputs.desktop_signed }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check candidate version
+      - name: Validate release inputs
+        id: version
+        env:
+          SERVER_PUBLIC: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
+          DESKTOP_PUBLIC: ${{ vars.SWIFTERP_DESKTOP_UPDATE_PUBLIC_KEY }}
         run: |
-          version="$(jq -er .version web/package.json)"
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]
-          test "${GITHUB_REF_NAME%-rc.*}" = "v$version"
-          test "$(jq -er .version "$GITHUB_WORKSPACE/Program/Computer/SwiftERP/src-tauri/tauri.conf.json")" = "$version"
-          grep -Fq "versionName = \"$version\"" "$GITHUB_WORKSPACE/Program/Phone/Android/app/build.gradle.kts"
-          grep -Fq "MARKETING_VERSION = $version;" "$GITHUB_WORKSPACE/Program/Phone/iOS/SwiftERP.xcodeproj/project.pbxproj"
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
+          version="${GITHUB_REF_NAME%-rc.*}"
+          version="${version#v}"
+          test "$(jq -er .version Program/Server/SwiftERP-Server/web/package.json)" = "$version"
+          test "$(jq -er .version Program/Computer/SwiftERP/src-tauri/tauri.conf.json)" = "$version"
+          grep -Fq "versionName = \"$version\"" Program/Phone/Android/app/build.gradle.kts
+          grep -Fq "MARKETING_VERSION = $version;" Program/Phone/iOS/SwiftERP.xcodeproj/project.pbxproj
+          candidate=false
+          server_signed=false
+          desktop_signed=false
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then candidate=true; fi
+          if [[ -n "$SERVER_PUBLIC" ]]; then server_signed=true; fi
+          if [[ -n "$DESKTOP_PUBLIC" ]]; then desktop_signed=true; fi
+          if [[ "$candidate" == false && ("$server_signed" == false || "$desktop_signed" == false) ]]; then
+            echo "Stable releases require both server and desktop update signing."
+            exit 1
+          fi
+          {
+            echo "candidate=$candidate"
+            echo "server_signed=$server_signed"
+            echo "desktop_signed=$desktop_signed"
+          } >> "$GITHUB_OUTPUT"
+
+  server:
+    name: Server (${{ matrix.platform }})
+    needs: release-inputs
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-amd64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos-amd64, runner: macos-26-intel }
+          - { platform: macos-arm64, runner: xcode-27 }
+          - { platform: windows-amd64, runner: windows-2025 }
+          - { platform: windows-arm64, runner: windows-11-arm }
+    defaults:
+      run:
+        working-directory: Program/Server/SwiftERP-Server
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.2'
@@ -46,64 +89,35 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: Program/Server/SwiftERP-Server/web/package-lock.json
-      - name: Test backend and build Web
+      - name: Build embedded Web
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+      - name: Test backend and updates
+        if: matrix.platform == 'linux-amd64'
         run: |
           go test -race ./...
           go vet ./...
-          npm --prefix web ci
-          npm --prefix web run build
-      - name: Build server packages and smoke test both layouts
+      - name: Build and start the native launcher and service
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SWIFTERP_SERVER_UPDATE_PUBLIC_KEY: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
         run: |
-          export CGO_ENABLED=0
-          work="$RUNNER_TEMP/server"
-          mkdir -p "$work"/{embedded,external/web,licenses/go} "$RUNNER_TEMP/candidates"
-          go build -mod=readonly -trimpath -tags embed -o "$work/embedded/swifterp" ./cmd/swifterp
-          go build -mod=readonly -trimpath -o "$work/external/swifterp" ./cmd/swifterp
-          cp -R web/dist/. "$work/external/web/"
-          cp "$(go env GOROOT)/LICENSE" "$work/licenses/go/Go-LICENSE"
-          shopt -s nullglob
-          go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/swifterp |
-            sort -u | while read -r module directory; do
-              if [[ -z "$module" ]]; then continue; fi
-              target="$work/licenses/go/$module"
-              mkdir -p "$target"
-              for notice in "$directory"/{LICENSE,LICENCE,COPYING,NOTICE,PATENTS}*; do
-                if [[ -f "$notice" ]]; then cp "$notice" "$target/"; fi
-              done
-            done
-          for layout in embedded external; do
-            cp "$GITHUB_WORKSPACE/LICENSE" "$work/$layout/"
-            cp -R "$work/licenses" "$work/$layout/"
-            (
-              state="$(mktemp -d)"
-              cd "$state"
-              "$work/$layout/swifterp" serve -config "$state/server.json" \
-                -listen 127.0.0.1:18080 -origin http://127.0.0.1:18080 -dev-http > server.log 2>&1 &
-              pid=$!
-              trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
-              if ! curl -fsS --retry 15 --retry-delay 1 --retry-connrefused \
-                http://127.0.0.1:18080/api/v1/health > health.json; then
-                cat server.log
-                exit 1
-              fi
-              jq -e '.service == "SwiftERP" and .apiVersion == 1' health.json
-              curl -fsS http://127.0.0.1:18080/ > index.html
-              grep -Fq '<title>SwiftERP</title>' index.html
-            )
-            tar -czf "$RUNNER_TEMP/candidates/SwiftERP-server-linux-amd64-$layout.tar.gz" -C "$work/$layout" .
-          done
-          cp "$GITHUB_WORKSPACE/LICENSE" web/dist/
-          tar -czf "$RUNNER_TEMP/candidates/SwiftERP-web.tar.gz" -C web/dist .
+          expected_os="${PLATFORM%-*}"
+          if [[ "$expected_os" == macos ]]; then expected_os=darwin; fi
+          test "$(go env GOHOSTOS)" = "$expected_os"
+          test "$(go env GOHOSTARCH)" = "${PLATFORM##*-}"
+          bash deploy/build-server.sh "$PLATFORM" "$PWD/ci-candidates"
       - uses: actions/upload-artifact@v7
         with:
-          name: candidate-server-web
-          path: ${{ runner.temp }}/candidates/*.tar.gz
+          name: candidate-server-${{ matrix.platform }}
+          path: Program/Server/SwiftERP-Server/ci-candidates/*.tar.gz
           if-no-files-found: error
           compression-level: 0
 
   desktop:
     name: Desktop (${{ matrix.platform }})
-    if: github.ref_type == 'tag'
+    needs: release-inputs
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -114,9 +128,17 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bundle: deb
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bundle: deb
           - platform: windows-amd64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
+            bundle: nsis
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
             bundle: nsis
           - platform: macos-universal
             runner: xcode-27
@@ -149,6 +171,9 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BUNDLE: ${{ matrix.bundle }}
+          UPDATE_PUBKEY: ${{ vars.SWIFTERP_DESKTOP_UPDATE_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY_PASSWORD }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
@@ -159,16 +184,31 @@ jobs:
           fi
           npm --prefix Program/Server/SwiftERP-Server/web ci
           npm --prefix Program/Computer/SwiftERP ci
-          npm --prefix Program/Computer/SwiftERP run build -- --target "$TARGET" --bundles "$BUNDLE" -- --locked
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          key = os.environ['UPDATE_PUBKEY'].strip()
+          config = {'version': os.environ['GITHUB_REF_NAME'].removeprefix('v')}
+          if key:
+              if not os.environ.get('TAURI_SIGNING_PRIVATE_KEY'):
+                  raise SystemExit('Desktop update signing key is missing')
+              config['plugins'] = {'updater': {'pubkey': key}}
+              config['bundle'] = {'createUpdaterArtifacts': True}
+          Path('ci-tauri.json').write_text(json.dumps(config), encoding='utf-8')
+          PY
+          npm --prefix Program/Computer/SwiftERP run build -- --config "$PWD/ci-tauri.json" --target "$TARGET" --bundles "$BUNDLE" -- --locked
       - name: Test desktop routes
         if: runner.os == 'Linux'
         working-directory: Program/Computer/SwiftERP/src-tauri
-        run: cargo test --locked --release --target x86_64-unknown-linux-gnu
+        run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Stage desktop package
         env:
           TARGET: ${{ matrix.target }}
           BUNDLE: ${{ matrix.bundle }}
           PLATFORM: ${{ matrix.platform }}
+          SIGNED: ${{ needs.release-inputs.outputs.desktop_signed }}
         run: |
           desktop=Program/Computer/SwiftERP
           bundle_dir="$desktop/src-tauri/target/$TARGET/release/bundle"
@@ -198,6 +238,17 @@ jobs:
                   target.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copyfile(path, target)
           PY
+          if [[ "$SIGNED" == true ]]; then
+            case "$BUNDLE" in
+              deb) assets=("$bundle_dir"/deb/*.deb) ; extension=deb ;;
+              nsis) assets=("$bundle_dir"/nsis/*.exe) ; extension=exe ;;
+              app) assets=("$bundle_dir"/macos/*.app.tar.gz) ; extension=app.tar.gz ;;
+            esac
+            [[ "${#assets[@]}" == 1 && -s "${assets[0]}.sig" ]]
+            file="SwiftERP-update-$PLATFORM.$extension"
+            cp "${assets[0]}" "dist/candidates/$file"
+            cp "${assets[0]}.sig" "dist/candidates/$file.sig"
+          fi
           if [[ "$BUNDLE" == app ]]; then
             app="$bundle_dir/macos/SwiftERP.app"
             executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
@@ -208,6 +259,8 @@ jobs:
             ditto -c -k dist/package "dist/candidates/SwiftERP-desktop-$PLATFORM.zip"
           else
             if [[ "$BUNDLE" == deb ]]; then
+              architecture="${PLATFORM#linux-}"
+              test "$(dpkg-deb --field "$bundle_dir"/deb/*.deb Architecture)" = "$architecture"
               cp "$bundle_dir"/deb/*.deb dist/package/
             else
               cp "$bundle_dir"/nsis/*.exe dist/package/
@@ -218,13 +271,13 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: candidate-desktop-${{ matrix.platform }}
-          path: dist/candidates/SwiftERP-desktop-${{ matrix.platform }}.zip
+          path: dist/candidates/*
           if-no-files-found: error
           compression-level: 0
 
   android:
     name: Android (Release and Debug)
-    if: github.ref_type == 'tag'
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -260,62 +313,89 @@ jobs:
           compression-level: 0
 
   ios:
-    if: github.ref_type == 'tag'
+    needs: release-inputs
     uses: ./.github/workflows/ios-build.yml
 
   publish:
-    name: Publish GitHub pre-release
-    needs: [server-web, desktop, android, ios]
+    name: Publish Release and GHCR
+    concurrency:
+      group: swifterp-publication
+    needs: [release-inputs, server, desktop, android, ios]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write
+      packages: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: Program/Server/SwiftERP-Server/go.sum
       - uses: actions/download-artifact@v8
         with:
           pattern: candidate-*
           path: candidates
           merge-multiple: true
-      - name: Verify files and publish
-        working-directory: candidates
+      - name: Verify files and generate update manifests
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SERVER_SIGNED: ${{ needs.release-inputs.outputs.server_signed }}
+          DESKTOP_SIGNED: ${{ needs.release-inputs.outputs.desktop_signed }}
+          SWIFTERP_SERVER_UPDATE_PUBLIC_KEY: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
+          SWIFTERP_SERVER_UPDATE_SEED: ${{ secrets.SWIFTERP_SERVER_UPDATE_SEED }}
+        run: bash Program/Server/SwiftERP-Server/deploy/prepare-release.sh
+      - name: Check for an existing publication
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          files=(
-            SwiftERP-server-linux-amd64-embedded.tar.gz
-            SwiftERP-server-linux-amd64-external.tar.gz
-            SwiftERP-web.tar.gz
-            SwiftERP-desktop-linux-amd64.zip
-            SwiftERP-desktop-windows-amd64.zip
-            SwiftERP-desktop-macos-universal.zip
-            SwiftERP-android.zip
-            SwiftERP-ios-arm64-unsigned.zip
-          )
-          for file in "${files[@]}"; do test -s "$file"; done
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          sha256sum "${files[@]}" > SHA256SUMS
-          sha256sum --check SHA256SUMS
-          files+=(SHA256SUMS)
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<EOF
-          本候选由 GitHub Actions 从提交 $GITHUB_SHA 构建。构建记录见 $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID。
-
-          - Server 提供 Linux x64 嵌入 Web 版、外置 Web 版，以及独立 Web 静态文件。
-          - Desktop 提供 Linux x64 DEB、Windows x64 NSIS 安装包和 macOS Universal 应用。Windows 和 macOS 包未进行发布签名或公证。
-          - Android 提供用于测试安装的 Debug APK 和待签名的 Release APK。
-          - iOS 提供面向设备的未签名应用，安装前需要使用自己的开发团队完成签名。
-
-          下载后可根据 SHA256SUMS 校验附件。
-          EOF
-          if gh release view "$GITHUB_REF_NAME" --json isDraft > "$RUNNER_TEMP/release.json"; then
-            if jq -e '.isDraft' "$RUNNER_TEMP/release.json" > /dev/null; then
-              gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-              gh release edit "$GITHUB_REF_NAME" --notes-file "$notes" --draft=false --prerelease --latest=false
-            else
-              echo "Candidate $GITHUB_REF_NAME is already published."
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > "$RUNNER_TEMP/existing"; then
+            if [[ "$(cat "$RUNNER_TEMP/existing")" == false ]]; then
+              echo "published=true" >> "$GITHUB_OUTPUT"
             fi
-          else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --prerelease --latest=false \
-              --title "SwiftERP $GITHUB_REF_NAME" --notes-file "$notes"
           fi
+      - name: Build and publish the multi-architecture image
+        if: steps.existing.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/swifterp-server"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --name swifterp-release --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            -f Program/Server/SwiftERP-Server/deploy/Dockerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:$GITHUB_REF_NAME" --push candidates
+          docker buildx imagetools inspect --raw "$image:$GITHUB_REF_NAME" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]'
+      - name: Publish the verified GitHub release
+        if: steps.existing.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.release-inputs.outputs.candidate }}
+        run: |
+          cd candidates
+          if ! gh release view "$GITHUB_REF_NAME" --json isDraft > /dev/null; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "SwiftERP $GITHUB_REF_NAME"
+          fi
+          gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          if [[ "$CANDIDATE" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false --latest
+          fi
+      - name: Promote the stable image
+        if: needs.release-inputs.outputs.candidate == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$GITHUB_REF_NAME"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/swifterp-server"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create --tag "$image:stable" "$image:$GITHUB_REF_NAME"

@@ -22,7 +22,7 @@ func TestSetupAndServerSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := store.Config()
-	if err := store.Start(cfg, ""); err != nil {
+	if err := store.Start(cfg); err != nil {
 		t.Fatal(err)
 	}
 	db, err := Open(cfg.Database)

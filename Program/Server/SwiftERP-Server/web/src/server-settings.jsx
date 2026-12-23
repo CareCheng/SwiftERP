@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Database, Radio, Save, Server } from 'lucide-react'
 import { api } from './api'
+import { ServerUpdate } from './updates'
 import { Button, Field, Loading, Notice } from './ui'
 
 export function ServerSettings({ onError }) {
@@ -75,6 +76,7 @@ export function ServerSettings({ onError }) {
           {settings.saved.origin && settings.saved.origin !== settings.current.origin && <span>新访问地址 <b>{settings.saved.origin}</b></span>}</div>
         : saved && <div className="success" role="status">配置已保存。</div>}
     </div>
+    {settings && <ServerUpdate pendingConfiguration={settings.restartRequired} />}
     {draft && <div className="server-layout">
       <form className="settings-card server-draft" noValidate onSubmit={submit}>
         <div className="settings-title">
@@ -93,8 +95,8 @@ export function ServerSettings({ onError }) {
           <div><h2>存储</h2><p>路径均相对于服务端环境。</p></div>
         </div>
         <Field label="数据库文件路径" value={draft.databasePath} change={value => update('databasePath', value)}
-          aria-describedby="server-db-hint" required disabled={busy} />
-        <p className="setting-hint" id="server-db-hint">目标文件不存在时会创建新库。原库数据保留在原位置。</p>
+          aria-describedby="server-db-hint" required disabled={busy || settings.managed} />
+        <p className="setting-hint" id="server-db-hint">{settings.managed ? '启动器管理当前数据库。' : '目标文件不存在时会创建新库。原库数据保留在原位置。'}</p>
         <Field label="配置文件路径" value={draft.configPath} change={value => update('configPath', value)}
           aria-describedby="server-config-hint" required disabled={busy} />
         <p className="setting-hint" id="server-config-hint">更换位置时，请使用尚未被占用的 .json 文件名。</p>

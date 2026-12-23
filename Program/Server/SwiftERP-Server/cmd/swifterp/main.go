@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,7 +21,10 @@ import (
 	"time"
 
 	"golang.org/x/term"
+	"swifterp/internal/dbupgrade"
 	"swifterp/internal/erp"
+	"swifterp/internal/launcher"
+	"swifterp/internal/release"
 	"swifterp/internal/serverconfig"
 	"swifterp/web"
 )
@@ -80,8 +85,22 @@ func run(args []string) error {
 			return err
 		}
 		return serverconfig.RemoveSetupKey(serverconfig.SetupPath(*dbPath))
+	case "describe":
+		if err := parse(flags, args); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(release.Identity{Version: release.Version, Schema: dbupgrade.Schema})
+	case "migrate":
+		from := flags.Int("from", 0, "来源数据库结构版本")
+		if err := parse(flags, args); err != nil {
+			return err
+		}
+		if *dbPath == "" || *from < 1 {
+			return errors.New("迁移须指定隔离数据库路径及来源结构")
+		}
+		return dbupgrade.Migrate(context.Background(), *dbPath, *from)
 	case "serve":
-		return serve(flags, args, binDir, anchor, dbPath)
+		return serve(flags, args, anchor)
 	default:
 		return fmt.Errorf("未知命令 %q，支持 serve、init、recover", command)
 	}
@@ -119,9 +138,8 @@ func readPassword(input *os.File) (string, error) {
 	return strings.TrimSuffix(strings.TrimSuffix(value, "\n"), "\r"), nil
 }
 
-func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *string) error {
+func serve(flags *flag.FlagSet, args []string, anchor *string) error {
 	addr := flags.String("listen", "", "覆盖监听地址")
-	webDir := flags.String("web", "", "覆盖自动发现的 React 静态构建目录")
 	origin := flags.String("origin", "", "覆盖浏览器来源，例如 https://erp.example.com")
 	flags.String("tls-cert", "", "覆盖 TLS 证书")
 	flags.String("tls-key", "", "覆盖 TLS 私钥")
@@ -137,6 +155,10 @@ func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *st
 	store, err := loadConfig(*anchor)
 	if err != nil {
 		return err
+	}
+	managed := launcher.Child()
+	if managed != nil {
+		store.UseManagedDatabase(flags.Lookup("db").Value.String())
 	}
 	config := store.Config()
 	var overrideErr error
@@ -174,18 +196,25 @@ func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *st
 	if err != nil {
 		return err
 	}
-	assets, directory, cleanup, err := loadWeb(*webDir, binDir)
-	if err != nil {
-		return err
+	assets := web.Embedded()
+	if _, err := fs.Stat(assets, "index.html"); err != nil {
+		return fmt.Errorf("内置 Web 未通过启动检查: %w", err)
 	}
-	defer cleanup()
+	var tlsConfig *tls.Config
+	if config.TLSCert != "" {
+		certificate, err := tls.LoadX509KeyPair(config.TLSCert, config.TLSKey)
+		if err != nil {
+			return err
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+	}
 
 	listener, err := net.Listen("tcp", config.Listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	if err := store.Start(config, directory); err != nil {
+	if err := store.Start(config); err != nil {
 		return err
 	}
 	db, err := erp.Open(config.Database)
@@ -210,7 +239,7 @@ func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *st
 	if err != nil {
 		return err
 	}
-	options := erp.ServerOptions{Web: assets, WebPath: directory, Settings: store, AccountKey: key,
+	options := erp.ServerOptions{Web: assets, Settings: store, AccountKey: key, Updater: managed,
 		AndroidOrigins: origins, AssetLinks: android, AppleAssociation: apple}
 	if !initialized {
 		options.SetupKey, err = serverconfig.SetupKey(setupPath)
@@ -223,23 +252,37 @@ func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *st
 		log.Printf("清理首次设置密钥: %v", err)
 	}
 	server := &http.Server{
-		Addr: config.Listen, Handler: erp.NewHandler(db, browserOrigin, !config.DevHTTP, options),
+		Addr: config.Listen, TLSConfig: tlsConfig, Handler: erp.NewHandler(db, browserOrigin, !config.DevHTTP, options),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if managed != nil {
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+		if err := managed.Ready(ctx, release.Identity{Version: release.Version, Schema: dbupgrade.Schema}); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		deadline, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		deadline, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		server.Shutdown(deadline)
+		if server.Shutdown(deadline) != nil {
+			server.Close()
+		}
 	}()
 	log.Printf("SwiftERP %s，监听 %s", browserOrigin, config.Listen)
 	if config.TLSCert != "" {
-		err = server.ServeTLS(listener, config.TLSCert, config.TLSKey)
+		err = server.ServeTLS(listener, "", "")
 	} else {
 		err = server.Serve(listener)
 	}
@@ -249,42 +292,4 @@ func serve(flags *flag.FlagSet, args []string, binDir string, anchor, dbPath *st
 		return nil
 	}
 	return err
-}
-
-func loadWeb(explicit, binDir string) (fs.FS, string, func(), error) {
-	if explicit != "" {
-		return openWeb(explicit)
-	}
-	if assets := web.Embedded(); assets != nil {
-		return assets, "", func() {}, nil
-	}
-	for _, directory := range []string{filepath.Join(binDir, "web"), filepath.Join(binDir, "web", "dist"), "web/dist", "web"} {
-		assets, path, close, err := openWeb(directory)
-		if err == nil {
-			return assets, path, close, nil
-		}
-	}
-	return nil, "", nil, errors.New("未找到已编译的 Web 前端，请将构建产物放在程序旁的 web/ 或使用嵌入版")
-}
-
-func openWeb(directory string) (fs.FS, string, func(), error) {
-	directory, err := filepath.Abs(directory)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	directory, err = filepath.EvalSymlinks(directory)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	index, indexErr := root.Stat("index.html")
-	assets, assetsErr := root.Stat("assets")
-	if indexErr != nil || assetsErr != nil || !index.Mode().IsRegular() || !assets.IsDir() {
-		root.Close()
-		return nil, "", nil, fmt.Errorf("%s 缺少构建产物 index.html 或 assets/", directory)
-	}
-	return root.FS(), directory, func() { root.Close() }, nil
 }

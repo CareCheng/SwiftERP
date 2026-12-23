@@ -1,6 +1,6 @@
 [package]
 name = "swifterp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [build-dependencies]
@@ -14,3 +14,4 @@ serde_json = "1"
 tauri = { version = "2", features = [] }
 url = "2"
 base64 = "0.22"
+tauri-plugin-updater = "2"

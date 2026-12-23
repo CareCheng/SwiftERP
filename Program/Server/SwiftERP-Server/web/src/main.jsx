@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Building2, ChartNoAxesCombined, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Ellipsis, FileText, LayoutGrid, LogOut, Package, Plus, Printer, RefreshCw, Server, ShieldCheck, Truck, UserRound, Users, Warehouse } from 'lucide-react'
 import { api, configuredAddress, connect, desktop, listPath, newRequestKey, printDocument } from './api'
 import { Button, Dialog, Empty, Field, Loading, Notice, Picker, SearchBox, Status, Toggle, formatTime, roleNames, typeNames } from './ui'
+import { DesktopUpdate, useDesktopUpdate } from './updates'
 import { ServerSettings } from './server-settings'
 import { CustomFields, SelectField, StockEditor, fieldValue, useServerClock, zonedParts } from './stock'
 import { ReceivingFields, Settlement, paymentMethods } from './receiving'
@@ -20,6 +21,7 @@ const modules = {
   users: { title: '成员与权限', icon: Users, path: '/users', search: '搜索账号或名称' },
   audit: { title: '操作审计', icon: ShieldCheck, path: '/audit', search: '搜索动作、对象或操作者' },
   server: { title: '服务端配置', icon: Server },
+  desktopUpdate: { title: '应用更新', icon: RefreshCw },
 }
 
 function Brand() {
@@ -278,6 +280,7 @@ function Workspace({ session, address, signedOut, openSettings, closeSettings, s
   const [flash, setFlash] = useState('')
   const [logoutError, setLogoutError] = useState(null)
   const [logoutBusy, setLogoutBusy] = useState(false)
+  const desktopUpdate = useDesktopUpdate(desktop)
   const admin = session.user.role === 'admin'
   const canPost = session.user.role !== 'viewer'
   const actualWarehouse = session.user.warehouseId || warehouse.value
@@ -319,6 +322,7 @@ function Workspace({ session, address, signedOut, openSettings, closeSettings, s
   const groups = [
     { name: '业务管理', ids: ['home', 'inventory', 'documents', 'finance'] },
     { name: '基础资料', ids: ['products', 'suppliers', 'warehouses'] },
+    ...(desktop ? [{ name: '应用', ids: ['desktopUpdate'] }] : []),
     ...(admin && !desktop ? [{ name: '系统管理', ids: ['users', 'audit', 'server'] }] : []),
   ]
   const mobileTabs = ['home', 'inventory', 'documents', 'finance']
@@ -330,7 +334,7 @@ function Workspace({ session, address, signedOut, openSettings, closeSettings, s
     </button>
   }
   const accountActions = { session, address, edit: () => setAccount(true), connectTo: openSettings, logOut, busy: logoutBusy }
-  const businessPage = !['users', 'audit', 'server'].includes(active)
+  const businessPage = !['users', 'audit', 'server', 'desktopUpdate'].includes(active)
 
   return <div className="shell">
     <aside className="sidebar glass">
@@ -371,7 +375,9 @@ function Workspace({ session, address, signedOut, openSettings, closeSettings, s
         </div>
         <Notice error={logoutError} />
         {flash && <div className="success" role="status">{flash}</div>}
-        {active === 'server' ? <ServerSettings onError={onError} /> : active === 'home' ? <Dashboard session={session} warehouse={actualWarehouse} refresh={refresh} navigate={navigate}
+        {desktopUpdate.result?.version && active !== 'desktopUpdate' &&
+          <Button onClick={() => navigate('desktopUpdate')}>桌面版本 {desktopUpdate.result.version} 可更新</Button>}
+        {active === 'desktopUpdate' ? <DesktopUpdate update={desktopUpdate} /> : active === 'server' ? <ServerSettings onError={onError} /> : active === 'home' ? <Dashboard session={session} warehouse={actualWarehouse} refresh={refresh} navigate={navigate}
           open={item => setAction({ kind: 'detail', item })} onError={onError} /> : active === 'finance' ?
           <FinanceWorkspace key={settlement?.value || 'finance'} session={session} warehouse={actualWarehouse} refresh={refresh} onError={onError}
             settlement={settlement} open={item => setAction({ kind: 'detail', item, finance: true })}

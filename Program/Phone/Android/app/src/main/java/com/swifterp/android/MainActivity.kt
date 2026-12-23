@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
 
 internal class WorkspaceModel(application: Application) : AndroidViewModel(application) {
     val api = SwiftApi(application)
+    val updates = AppUpdates(application)
     var address by mutableStateOf(api.address)
     var session by mutableStateOf<Session?>(null)
     var configuring by mutableStateOf(address.isEmpty())
@@ -176,6 +177,12 @@ internal fun Throwable.displayMessage(): String {
 
 @Composable
 private fun SwiftWorkspace(model: WorkspaceModel) {
+    LaunchedEffect(model.updates) {
+        while (true) {
+            model.updates.check()
+            delay(6 * 60 * 60 * 1_000L)
+        }
+    }
     Box(Modifier.fillMaxSize().background(workspaceBackground()).safeDrawingPadding().imePadding()) {
         val session = model.session
         if (model.configuring || session == null) {
@@ -287,7 +294,7 @@ private fun Gateway(model: WorkspaceModel) {
     }
 }
 
-private enum class Preferences { Menu, Account, Connection }
+private enum class Preferences { Menu, Account, Connection, About }
 
 private enum class Tab(val label: String, val path: String, val glyph: WorkspaceGlyph) {
     OVERVIEW("工作台", "", WorkspaceGlyph.Grid),
@@ -411,6 +418,10 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             SettingsRow("连接设置", model.address, WorkspaceGlyph.Server, enabled = !signingOut) {
                 preferences = Preferences.Connection
             }
+            SettingsRow("关于 SwiftERP", model.updates.available?.let { "发现新版本 ${it.version}" }
+                ?: "版本与更新日志", WorkspaceGlyph.Grid, enabled = !signingOut) {
+                preferences = Preferences.About
+            }
             ErrorBanner(logoutError)
             Action(if (signingOut) "正在退出…" else "退出登录", enabled = !signingOut) {
                 scope.launch {
@@ -430,6 +441,7 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
                 }
             }
         }
+        Preferences.About -> AboutPopup(model.updates) { preferences = Preferences.Menu }
         Preferences.Account -> AccountPopup(model.api, { preferences = Preferences.Menu }, { model.session = it }, expired)
         Preferences.Connection -> ConnectionPopup(model, close = { preferences = Preferences.Menu }, saved = { preferences = null })
         null -> Unit

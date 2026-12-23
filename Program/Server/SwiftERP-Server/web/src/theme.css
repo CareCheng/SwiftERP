@@ -556,3 +556,9 @@ body:has(dialog[open]) { overflow: hidden; }
 @media (forced-colors: active) {
   .account-segments .button[aria-pressed=true] { border-color: Highlight; }
 }
+
+.release-settings { display: grid; gap: 12px; margin-bottom: 16px; }
+.release-settings h2, .release-settings p { margin: 0; }
+.release-settings .settings-actions { justify-content: flex-start; }
+.release-settings .button { justify-self: start; }
+.release-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto; }

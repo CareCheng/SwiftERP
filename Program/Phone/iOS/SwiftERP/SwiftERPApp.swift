@@ -4,9 +4,21 @@ import UIKit
 @main
 struct SwiftERPApp: App {
     @State private var api = SwiftAPI()
+    @State private var updates = AppUpdates()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
-        WindowGroup { RootView(api: api) }
+        WindowGroup {
+            RootView(api: api)
+                .environment(updates)
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    while !Task.isCancelled {
+                        await updates.check()
+                        try? await Task.sleep(for: .seconds(6 * 60 * 60))
+                    }
+                }
+        }
     }
 }
 
@@ -200,10 +212,11 @@ struct RootView: View {
 }
 
 struct WorkspaceSettings: View {
-    private enum Destination { case menu, account, connection }
+    private enum Destination { case menu, account, connection, about }
     let api: SwiftAPI
     let session: Session
     let close: () -> Void
+    @Environment(AppUpdates.self) private var updates
     @State private var destination = Destination.menu
     @State private var address = ""
     @State private var error: String?
@@ -234,10 +247,15 @@ struct WorkspaceSettings: View {
                     error = nil
                     destination = .connection
                 }
+                settingsRow("关于 SwiftERP", detail: updates.available.map { "发现新版本 \($0.version)" } ?? "版本与更新日志", icon: "info.circle") {
+                    destination = .about
+                }
                 ErrorMessage(message: error)
                 Button(busy ? "正在退出…" : "退出登录") { Task { await signOut() } }
                     .buttonStyle(SwiftAction()).disabled(busy)
             }
+        case .about:
+            AboutApp(close: { destination = .menu })
         case .account:
             AccountScreen(api: api, close: { destination = .menu })
         case .connection:

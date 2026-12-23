@@ -9,12 +9,13 @@ import (
 	"strings"
 	"sync"
 
+	"swifterp/internal/launcher"
 	"swifterp/internal/serverconfig"
 )
 
 type ServerOptions struct {
 	Web              fs.FS
-	WebPath          string
+	Updater          *launcher.Client
 	Settings         *serverconfig.Store
 	SetupKey         string
 	FinishSetup      func() error
@@ -88,6 +89,8 @@ func (a *app) serverRoutes(mux *http.ServeMux, options ServerOptions) {
 		a.respondSettings(w, options.Settings.View())
 		return nil
 	}))
+	var administration sync.Mutex
+	a.updateRoutes(mux, options, &administration)
 	mux.HandleFunc("PUT /api/v1/server/settings", a.require("admin", func(w http.ResponseWriter, r *http.Request, p principal, auth authentication) error {
 		if !auth.browser {
 			return forbidden
@@ -103,7 +106,18 @@ func (a *app) serverRoutes(mux *http.ServeMux, options ServerOptions) {
 			return invalid("请提供访问地址，留空时使用本机地址")
 		}
 		request.Input.Origin = *request.Origin
-		value, err := options.Settings.Save(request.Input, strings.Trim(r.Header.Get("If-Match"), "\""), options.WebPath, func(path string) error {
+		administration.Lock()
+		defer administration.Unlock()
+		if options.Updater != nil {
+			var status launcher.Status
+			if err := options.Updater.Call(r.Context(), "GET", "/status", nil, &status); err != nil {
+				return err
+			}
+			if status.State == "preparing" || status.State == "maintenance" {
+				return conflict("update_in_progress", "请等待服务端更新完成")
+			}
+		}
+		value, err := options.Settings.Save(request.Input, strings.Trim(r.Header.Get("If-Match"), "\""), func(path string) error {
 			return checkDatabase(r.Context(), path)
 		})
 		if errors.Is(err, serverconfig.ErrVersion) {
