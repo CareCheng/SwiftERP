@@ -415,8 +415,8 @@ func (s *supervisor) control(w http.ResponseWriter, r *http.Request) {
 		}{saved.Status, s.feed != nil && release.ValidTag(saved.Active.Version)})
 	case r.Method == "POST" && r.URL.Path == "/check":
 		var input struct{ Channel string }
-		if s.feed == nil || !release.ValidTag(saved.Active.Version) {
-			write(409, map[string]string{"error": "此安装未启用官方签名更新"})
+		if !release.ValidTag(saved.Active.Version) {
+			write(409, map[string]string{"error": "此构建没有可比较的官方版本号"})
 			return
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil ||
@@ -456,7 +456,11 @@ func (s *supervisor) check(ctx context.Context, current release.Identity, channe
 	if cached.Current == current.Version && time.Now().Before(cached.until) {
 		return cached, nil
 	}
-	latest, err := s.feed.Latest(ctx, channel)
+	feed := s.feed
+	if feed == nil {
+		feed = release.NewFeed(nil)
+	}
+	latest, err := feed.Latest(ctx, channel)
 	if err != nil {
 		return proposal{}, err
 	}
@@ -465,7 +469,7 @@ func (s *supervisor) check(ctx context.Context, current release.Identity, channe
 	if latest.Draft || !release.ValidTag(latest.Tag) || (channel == "stable" && (latest.RC || semver.Prerelease(latest.Tag) != "")) {
 		return plan, errors.New("官方渠道的发行标签无效")
 	}
-	if semver.Compare(latest.Tag, current.Version) > 0 {
+	if semver.Compare(latest.Tag, current.Version) > 0 && s.feed != nil {
 		stops, err := release.Route(ctx, current, latest.Tag, s.platform, s.feed.Manifest)
 		if err != nil {
 			plan.Problem = err.Error()

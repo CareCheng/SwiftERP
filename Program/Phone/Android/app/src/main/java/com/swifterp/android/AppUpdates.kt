@@ -27,7 +27,7 @@ internal data class AppRelease(val version: String, val notes: String)
 
 internal class AppUpdates(context: Context) {
     private val preferences = context.getSharedPreferences("app-updates", Context.MODE_PRIVATE)
-    var candidates by mutableStateOf(preferences.getBoolean("candidates", false))
+    var candidates by mutableStateOf(preferences.getBoolean("candidates", BuildConfig.UPDATE_CANDIDATE))
         private set
     var available by mutableStateOf<AppRelease?>(null)
         private set
@@ -69,7 +69,7 @@ internal class AppUpdates(context: Context) {
         val tag = if (includeCandidates) {
             val releases = JSONArray(get("https://api.github.com/repos/CareCheng/SwiftERP/releases?per_page=20"))
             (0 until releases.length()).asSequence().map(releases::getJSONObject)
-                .filter { !it.optBoolean("draft") && it.optBoolean("prerelease") }
+                .filter { !it.optBoolean("draft") }
                 .map { it.getString("tag_name") }.firstOrNull { tagPattern.matches(it) }
         } else null
         val directory = if (tag == null) "$root/latest/download" else "$root/download/$tag"

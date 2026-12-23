@@ -1,3 +1,4 @@
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{sync::Mutex, time::Duration};
 use tauri::{AppHandle, State};
@@ -20,7 +21,6 @@ pub struct UpdateStatus {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
-    prerelease: bool,
     draft: bool,
 }
 
@@ -42,21 +42,21 @@ async fn endpoint(candidate: bool) -> Result<String, String> {
         .json::<Vec<Release>>()
         .await
         .map_err(|_| "官方候选版本信息无效")?;
-    let tag = releases.iter().find(|entry| {
-        entry.prerelease
-            && !entry.draft
-            && entry.tag_name.starts_with('v')
-            && entry.tag_name.contains("-rc.")
-            && entry
-                .tag_name
-                .bytes()
-                .all(|c| c.is_ascii_digit() || matches!(c, b'v' | b'.' | b'-' | b'r' | b'c'))
-    });
+    let tag = releases
+        .iter()
+        .filter(|entry| !entry.draft)
+        .filter_map(|entry| {
+            let version = Version::parse(entry.tag_name.strip_prefix('v')?).ok()?;
+            if !version.build.is_empty()
+                || !version.pre.is_empty() && !version.pre.as_str().starts_with("rc.")
+            {
+                return None;
+            }
+            Some((version, &entry.tag_name))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0));
     match tag {
-        Some(entry) => Ok(format!(
-            "{RELEASES}/download/{}/desktop-update.json",
-            entry.tag_name
-        )),
+        Some((_, tag)) => Ok(format!("{RELEASES}/download/{tag}/desktop-update.json")),
         None => Err("当前没有桌面发布候选".into()),
     }
 }
@@ -65,8 +65,9 @@ async fn endpoint(candidate: bool) -> Result<String, String> {
 pub async fn desktop_update_check(
     app: AppHandle,
     pending: State<'_, PendingUpdate>,
-    candidate: bool,
+    candidate: Option<bool>,
 ) -> Result<UpdateStatus, String> {
+    let version = &app.package_info().version;
     let available = app
         .config()
         .plugins
@@ -77,14 +78,14 @@ pub async fn desktop_update_check(
         .is_some_and(|key| !key.is_empty());
     let mut status = UpdateStatus {
         available,
-        current: app.package_info().version.to_string(),
+        current: version.to_string(),
         version: None,
         notes: None,
     };
     if !available {
         return Ok(status);
     }
-    let address = endpoint(candidate).await?;
+    let address = endpoint(candidate.unwrap_or_else(|| !version.pre.is_empty())).await?;
     let mut update = app
         .updater_builder()
         .endpoints(vec![address.parse().map_err(|_| "更新地址无效")?])

@@ -11,7 +11,6 @@ final class AppUpdates {
 
     private struct Release: Decodable {
         let tag_name: String
-        let prerelease: Bool
         let draft: Bool
     }
 
@@ -26,7 +25,8 @@ final class AppUpdates {
     }()
     private var lastAttempt: Date?
 
-    private(set) var candidates = UserDefaults.standard.bool(forKey: "updateCandidates")
+    private(set) var candidates = UserDefaults.standard.object(forKey: "updateCandidates") as? Bool
+        ?? (Bundle.main.object(forInfoDictionaryKey: "SwiftERPUpdateChannel") as? String == "rc")
     private(set) var available: Available?
     private(set) var checking = false
     private(set) var message: String?
@@ -62,7 +62,7 @@ final class AppUpdates {
             let history = try await get("https://api.github.com/repos/CareCheng/SwiftERP/releases?per_page=20")
             let releases = try JSONDecoder().decode([Release].self, from: history)
             candidate = releases.first {
-                $0.prerelease && !$0.draft && $0.tag_name.wholeMatch(of: Self.tag) != nil
+                !$0.draft && $0.tag_name.wholeMatch(of: Self.tag) != nil
             }?.tag_name
         }
         let directory = candidate.map { "download/\($0)" } ?? "latest/download"

@@ -28,7 +28,8 @@ cat >> "$notes" <<NOTES
 - 桌面端提供 Windows NSIS、Linux DEB 及 macOS Universal 应用。候选安装包的系统签名与公证按分发要求处理。
 - Android 提供 Debug APK 与未签名 Release APK，iOS 提供未签名设备包。
 - Compose 镜像为 ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/swifterp-server:$GITHUB_REF_NAME。
-- 服务端签名更新：$SERVER_SIGNED。桌面签名更新：$DESKTOP_SIGNED。
+- 服务端和桌面端可直接检查并安装官方更新。安装时自动验证签名，无需配置更新密钥。
+- Android 和 iOS 提供新版本和更新日志提示，安装使用平台发行包。
 - 构建记录 $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID。
 NOTES
 
@@ -38,15 +39,12 @@ ios="$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION = ([0-9]+);$/\1/p' "$root
 jq -n --arg version "$GITHUB_REF_NAME" --rawfile notes "$notes" --argjson android "$android" --argjson ios "$ios" \
   '{version:$version, notes:$notes, android:{build:$android}, ios:{build:$ios}}' > client-updates.json
 
-if [[ "$SERVER_SIGNED" == true ]]; then
-  (
-    cd "$root/Program/Server/SwiftERP-Server"
-    go run ./cmd/release-manifest "$GITHUB_REF_NAME" deploy/update-sources.json "$root/candidates"
-  )
-fi
+(
+  cd "$root/Program/Server/SwiftERP-Server"
+  go run ./cmd/release-manifest "$GITHUB_REF_NAME" deploy/update-sources.json "$root/candidates"
+)
 
-if [[ "$DESKTOP_SIGNED" == true ]]; then
-  python3 - "$notes" <<'PY'
+python3 - "$notes" <<'PY'
 import json
 import os
 import sys
@@ -80,7 +78,6 @@ Path("desktop-update.json").write_text(json.dumps({
     "platforms": platforms,
 }, ensure_ascii=False), encoding="utf-8")
 PY
-fi
 rm -f SHA256SUMS
 sha256sum -- ./* > "$RUNNER_TEMP/SHA256SUMS"
 mv "$RUNNER_TEMP/SHA256SUMS" .

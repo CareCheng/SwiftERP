@@ -30,9 +30,11 @@ jobs:
           sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK $sdk_version"
           [[ "$sdk_version" == 27.* ]]
+          channel=stable
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == *-rc.* ]]; then channel=rc; fi
           xcodebuild -project Program/Phone/iOS/SwiftERP.xcodeproj \
             -scheme SwiftERP -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/SwiftERP" CODE_SIGNING_ALLOWED=NO build
+            -derivedDataPath "$RUNNER_TEMP/SwiftERP" CODE_SIGNING_ALLOWED=NO SWIFTERP_UPDATE_CHANNEL="$channel" build
       - name: Package unsigned iOS app
         run: |
           app="$RUNNER_TEMP/SwiftERP/Build/Products/Release-iphoneos/SwiftERP.app"

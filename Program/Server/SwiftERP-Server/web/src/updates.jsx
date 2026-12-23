@@ -7,13 +7,15 @@ const running = state => ['preparing', 'maintenance'].includes(state)
 export function ServerUpdate({ pendingConfiguration }) {
   const [status, setStatus] = useState(null)
   const [plan, setPlan] = useState(null)
-  const [channel, setChannel] = useState('stable')
+  const [selectedChannel, setChannel] = useState(null)
   const [busy, setBusy] = useState(false)
   const [offline, setOffline] = useState(false)
   const [error, setError] = useState(null)
   const [confirm, setConfirm] = useState(false)
   const tracking = useRef(false)
   const live = running(status?.state)
+  const canCheck = status?.version?.startsWith('v')
+  const channel = selectedChannel ?? (status?.version?.includes('-rc.') ? 'rc' : 'stable')
 
   useEffect(() => {
     let active = true
@@ -52,13 +54,13 @@ export function ServerUpdate({ pendingConfiguration }) {
   }, [live])
 
   useEffect(() => {
-    if (!status?.available || live || channel !== 'stable') return
+    if (!canCheck || live) return
     let active = true
-    api('/server/update/check', { method: 'POST', body: { channel: 'stable' } })
+    api('/server/update/check', { method: 'POST', body: { channel } })
       .then(value => { if (active) setPlan(value) })
       .catch(() => {})
     return () => { active = false }
-  }, [status?.available, live, channel])
+  }, [canCheck, live, channel])
 
   async function check() {
     setBusy(true)
@@ -98,19 +100,19 @@ export function ServerUpdate({ pendingConfiguration }) {
     <h2>服务端更新</h2>
     {status?.version && <p>当前版本 {status.version}</p>}
     <Notice error={error} />
-    {status?.available === false && <p>当前安装未配置官方签名更新。</p>}
+    {status?.available === false && <p>此构建暂不支持网页内安装更新。请从 GitHub Releases 获取官方发行包。</p>}
     {status?.message && <p role="status">{status.message}</p>}
     {live && <p role="status">{offline ? '正在等待服务重新连接…' : status.state === 'preparing'
       ? `正在校验 ${status.target} 的升级包…`
       : `维护中 · ${status.version} · 第 ${status.step || 1}/${status.total} 段`}</p>}
-    {status?.available && !live && <>
+    {canCheck && !live && <>
       <div className="settings-actions">
         <label>渠道 <select value={channel} disabled={busy} onChange={event => {
           setChannel(event.target.value); setPlan(null); setConfirm(false)
         }}><option value="stable">稳定版</option><option value="rc">发布候选</option></select></label>
         <Button onClick={check} disabled={busy}>{busy ? '正在检查…' : '检查更新'}</Button>
       </div>
-      {plan && <ReleaseNotes version={plan.latest} notes={plan.id || plan.problem ? plan.notes : ''} />}
+      {plan && <ReleaseNotes version={plan.latest} notes={plan.latest !== plan.current ? plan.notes : ''} />}
       {plan?.problem && <Notice error={plan.problem} />}
       {plan?.id && <>
         <p>升级路线 {plan.current} → {plan.route.map(step => `${step.version}（结构 ${step.schema}）`).join(' → ')}</p>
@@ -138,8 +140,8 @@ export function useDesktopUpdate(enabled) {
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [channel, setChannel] = useState('stable')
-  const selected = useRef('stable')
+  const [selectedChannel, setChannel] = useState(null)
+  const selected = useRef(null)
   async function check(nextChannel, showError = true) {
     selected.current = nextChannel
     setChannel(nextChannel)
@@ -147,7 +149,8 @@ export function useDesktopUpdate(enabled) {
     setResult(null)
     setError(null)
     try {
-      setResult(await bridge('desktop_update_check', { candidate: nextChannel === 'rc' }))
+      const input = nextChannel === null ? {} : { candidate: nextChannel === 'rc' }
+      setResult(await bridge('desktop_update_check', input))
     } catch (failure) {
       if (showError) setError(failure)
     } finally {
@@ -156,7 +159,7 @@ export function useDesktopUpdate(enabled) {
   }
   useEffect(() => {
     if (!enabled) return
-    check('stable', false)
+    check(null, false)
     const timer = setInterval(() => check(selected.current, false), 6 * 60 * 60 * 1000)
     return () => clearInterval(timer)
   }, [enabled])
@@ -171,6 +174,7 @@ export function useDesktopUpdate(enabled) {
       setBusy(false)
     }
   }
+  const channel = selectedChannel ?? (result?.current.includes('-rc.') ? 'rc' : 'stable')
   return { result, error, busy, channel, check, install }
 }
 
@@ -181,7 +185,7 @@ export function DesktopUpdate({ update }) {
     <h2>桌面应用更新</h2>
     {result && <p>当前版本 {result.current}</p>}
     <Notice error={error} />
-    {result?.available === false && <p>此应用包未配置签名更新。</p>}
+    {result?.available === false && <p>此构建暂不支持应用内安装更新。请从 GitHub Releases 获取官方发行包。</p>}
     <div className="settings-actions">
       <label>渠道 <select value={channel} disabled={busy} onChange={event => {
         setConfirm(false); check(event.target.value)

@@ -22,8 +22,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       candidate: ${{ steps.version.outputs.candidate }}
-      server_signed: ${{ steps.version.outputs.server_signed }}
-      desktop_signed: ${{ steps.version.outputs.desktop_signed }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -33,6 +31,8 @@ jobs:
         env:
           SERVER_PUBLIC: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
           DESKTOP_PUBLIC: ${{ vars.SWIFTERP_DESKTOP_UPDATE_PUBLIC_KEY }}
+          SERVER_SECRET_SET: ${{ secrets.SWIFTERP_SERVER_UPDATE_SEED != '' }}
+          DESKTOP_SECRET_SET: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY != '' }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
           version="${GITHUB_REF_NAME%-rc.*}"
@@ -41,21 +41,13 @@ jobs:
           test "$(jq -er .version Program/Computer/SwiftERP/src-tauri/tauri.conf.json)" = "$version"
           grep -Fq "versionName = \"$version\"" Program/Phone/Android/app/build.gradle.kts
           grep -Fq "MARKETING_VERSION = $version;" Program/Phone/iOS/SwiftERP.xcodeproj/project.pbxproj
-          candidate=false
-          server_signed=false
-          desktop_signed=false
-          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then candidate=true; fi
-          if [[ -n "$SERVER_PUBLIC" ]]; then server_signed=true; fi
-          if [[ -n "$DESKTOP_PUBLIC" ]]; then desktop_signed=true; fi
-          if [[ "$candidate" == false && ("$server_signed" == false || "$desktop_signed" == false) ]]; then
-            echo "Stable releases require both server and desktop update signing."
+          if [[ -z "$SERVER_PUBLIC" || -z "$DESKTOP_PUBLIC" || "$SERVER_SECRET_SET" != true || "$DESKTOP_SECRET_SET" != true ]]; then
+            echo "SwiftERP releases require configured server and desktop update signing."
             exit 1
           fi
-          {
-            echo "candidate=$candidate"
-            echo "server_signed=$server_signed"
-            echo "desktop_signed=$desktop_signed"
-          } >> "$GITHUB_OUTPUT"
+          candidate=false
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then candidate=true; fi
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
 
   server:
     name: Server (${{ matrix.platform }})
@@ -189,13 +181,11 @@ jobs:
           import os
           from pathlib import Path
 
-          key = os.environ['UPDATE_PUBKEY'].strip()
-          config = {'version': os.environ['GITHUB_REF_NAME'].removeprefix('v')}
-          if key:
-              if not os.environ.get('TAURI_SIGNING_PRIVATE_KEY'):
-                  raise SystemExit('Desktop update signing key is missing')
-              config['plugins'] = {'updater': {'pubkey': key}}
-              config['bundle'] = {'createUpdaterArtifacts': True}
+          config = {
+              'version': os.environ['GITHUB_REF_NAME'].removeprefix('v'),
+              'plugins': {'updater': {'pubkey': os.environ['UPDATE_PUBKEY'].strip()}},
+              'bundle': {'createUpdaterArtifacts': True},
+          }
           Path('ci-tauri.json').write_text(json.dumps(config), encoding='utf-8')
           PY
           npm --prefix Program/Computer/SwiftERP run build -- --config "$PWD/ci-tauri.json" --target "$TARGET" --bundles "$BUNDLE" -- --locked
@@ -208,7 +198,6 @@ jobs:
           TARGET: ${{ matrix.target }}
           BUNDLE: ${{ matrix.bundle }}
           PLATFORM: ${{ matrix.platform }}
-          SIGNED: ${{ needs.release-inputs.outputs.desktop_signed }}
         run: |
           desktop=Program/Computer/SwiftERP
           bundle_dir="$desktop/src-tauri/target/$TARGET/release/bundle"
@@ -238,17 +227,15 @@ jobs:
                   target.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copyfile(path, target)
           PY
-          if [[ "$SIGNED" == true ]]; then
-            case "$BUNDLE" in
-              deb) assets=("$bundle_dir"/deb/*.deb) ; extension=deb ;;
-              nsis) assets=("$bundle_dir"/nsis/*.exe) ; extension=exe ;;
-              app) assets=("$bundle_dir"/macos/*.app.tar.gz) ; extension=app.tar.gz ;;
-            esac
-            [[ "${#assets[@]}" == 1 && -s "${assets[0]}.sig" ]]
-            file="SwiftERP-update-$PLATFORM.$extension"
-            cp "${assets[0]}" "dist/candidates/$file"
-            cp "${assets[0]}.sig" "dist/candidates/$file.sig"
-          fi
+          case "$BUNDLE" in
+            deb) assets=("$bundle_dir"/deb/*.deb) ; extension=deb ;;
+            nsis) assets=("$bundle_dir"/nsis/*.exe) ; extension=exe ;;
+            app) assets=("$bundle_dir"/macos/*.app.tar.gz) ; extension=app.tar.gz ;;
+          esac
+          [[ "${#assets[@]}" == 1 && -s "${assets[0]}.sig" ]]
+          file="SwiftERP-update-$PLATFORM.$extension"
+          cp "${assets[0]}" "dist/candidates/$file"
+          cp "${assets[0]}.sig" "dist/candidates/$file.sig"
           if [[ "$BUNDLE" == app ]]; then
             app="$bundle_dir/macos/SwiftERP.app"
             executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
@@ -297,6 +284,8 @@ jobs:
           "$sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
       - name: Build and package Android candidates
         working-directory: Program/Phone/Android
+        env:
+          ORG_GRADLE_PROJECT_swifterpUpdateCandidate: ${{ needs.release-inputs.outputs.candidate }}
         run: |
           ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug
           mkdir -p "$RUNNER_TEMP/android-package" "$RUNNER_TEMP/candidates"
@@ -343,8 +332,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          SERVER_SIGNED: ${{ needs.release-inputs.outputs.server_signed }}
-          DESKTOP_SIGNED: ${{ needs.release-inputs.outputs.desktop_signed }}
           SWIFTERP_SERVER_UPDATE_PUBLIC_KEY: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
           SWIFTERP_SERVER_UPDATE_SEED: ${{ secrets.SWIFTERP_SERVER_UPDATE_SEED }}
         run: bash Program/Server/SwiftERP-Server/deploy/prepare-release.sh
