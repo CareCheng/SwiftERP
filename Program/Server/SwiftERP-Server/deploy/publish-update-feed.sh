@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-candidates="$PWD/${1:-candidates}"
+candidates="$(realpath "${1:-candidates}")"
 feed="$(mktemp -d)"
 trap 'rm -rf "$feed"' EXIT
 git -C "$feed" init --quiet --initial-branch=update-feed

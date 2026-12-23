@@ -390,4 +390,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: bash Program/Server/SwiftERP-Server/deploy/publish-update-feed.sh
+        run: |
+          published="$(mktemp -d "$RUNNER_TEMP/swifterp-published.XXXXXX")"
+          gh release download "$GITHUB_REF_NAME" --dir "$published" \
+            --pattern client-updates.json --pattern desktop-update.json --pattern server-update.json
+          bash Program/Server/SwiftERP-Server/deploy/publish-update-feed.sh "$published"
