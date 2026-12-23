@@ -24,19 +24,24 @@
 
 ## 使用 Docker Compose
 
-从同一 Release 取出 `compose.yaml`。镜像地址为 `ghcr.io/carecheng/swifterp-server`，支持 Linux amd64 和 arm64。设置 `SWIFTERP_IMAGE` 为本次 Release 的准确镜像标签，稳定通道也可使用 `:stable`。
+从仓库根获取 [compose.yaml](../compose.yaml) 和 [.env.example](../.env.example)，也可以从所选 Release 获取对应的 `compose.yaml`。镜像 `ghcr.io/carecheng/swifterp-server` 支持 Linux AMD64 和 ARM64。首次部署时把 `.env.example` 复制为 `.env`，将 `SWIFTERP_IMAGE` 设为所选 Release 的镜像标签。选择稳定通道时也可使用已发布的 `:stable`。
 
-在 `compose.yaml` 旁准备 `tls/cert.pem` 和 `tls/key.pem`，授予容器 UID 10001 读取权限。给 Compose 设置实际对外 HTTPS 地址，默认为宿主环回地址发布 8443。连接其他设备时，用 `SWIFTERP_BIND` 指定可达的监听地址，并让 `SWIFTERP_ORIGIN` 与用户实际访问的域名及端口一致。
+在 `compose.yaml` 旁准备 `tls/cert.pem` 和 `tls/key.pem`，确保容器 UID/GID `10001:10001` 能进入目录并读取证书和私钥。在 `.env` 中设置 `SWIFTERP_ORIGIN` 为实际 HTTPS 访问地址，证书须与该地址的主机名或 IP 匹配。默认仅通过宿主环回地址发布 `8443`。供其他设备使用时，修改 `SWIFTERP_BIND` 为宿主机可达的监听地址，按需调整 `SWIFTERP_PORT`。
 
 ```sh
-export SWIFTERP_IMAGE=ghcr.io/carecheng/swifterp-server:stable
-export SWIFTERP_ORIGIN=https://erp.example.com:8443
-export SWIFTERP_BIND=0.0.0.0
-docker compose up -d --wait
-docker compose logs swifterp
+docker compose -p swifterp up -d --wait
+docker compose -p swifterp logs swifterp
 ```
 
-首次运行的日志包含设置密钥。保留 Compose 的 `data` 命名卷。容器重新创建后，启动器从卷恢复已经启用的版本。需要更新基础镜像、运行库或启动器时，更新 `SWIFTERP_IMAGE` 后执行 `docker compose pull` 和 `docker compose up -d --wait`。应用进程继续从卷中的已验证版本启动。
+首次运行的日志包含设置密钥。部署使用以下挂载。
+
+| 容器路径 | 默认挂载 | 内容 |
+| --- | --- | --- |
+| `/var/lib/swifterp` | 可读写的 `data` 命名卷 | SQLite 数据、账户密钥、配置、已启用程序和回滚状态 |
+| `/run/swifterp-tls` | 只读的 `./tls`，可用 `SWIFTERP_TLS_DIR` 自定义 | `cert.pem` 和 `key.pem` |
+| `/tmp` | 临时 `tmpfs` | 运行时临时文件 |
+
+重建容器时沿用同一个 Compose 项目名和数据卷。备份时在服务停止后复制整个 `data` 卷，同时保存 `.env` 和 TLS 文件。需要更新基础镜像、运行库或启动器时，修改 `.env` 中的 `SWIFTERP_IMAGE`，执行 `docker compose -p swifterp pull` 和 `docker compose -p swifterp up -d --wait`。应用进程继续从卷中的已验证版本启动。
 
 ## 更新应用
 
