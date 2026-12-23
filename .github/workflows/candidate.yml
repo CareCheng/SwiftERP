@@ -201,7 +201,9 @@ jobs:
           if [[ "$BUNDLE" == app ]]; then
             app="$bundle_dir/macos/SwiftERP.app"
             executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
-            xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/$executable"
+            architectures="$(xcrun lipo -archs "$app/Contents/MacOS/$executable")"
+            echo "SwiftERP macOS architectures: $architectures"
+            [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
             ditto "$app" dist/package/SwiftERP.app
             ditto -c -k dist/package "dist/candidates/SwiftERP-desktop-$PLATFORM.zip"
           else
