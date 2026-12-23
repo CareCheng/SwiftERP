@@ -19,4 +19,4 @@ SwiftERP 是面向商品、仓库与供应商结算的自托管 ERP。Go 服务�
 
 ## 许可证
 
-SwiftERP 以 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）发布。随源码分发的第三方文件适用各自的[许可证](Docs/第三方声明.md)。
+SwiftERP 以 [Apache License 2.0](LICENSE)（`Apache-2.0`）发布。随源码分发的第三方文件适用各自的[许可证](Docs/第三方声明.md)。
