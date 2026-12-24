@@ -1,6 +1,9 @@
 {
-  "version": "v0.1.2-rc.3",
-  "notes": "# SwiftERP v0.1.2-rc.3\n\n- 服务端、桌面和移动端通过公开更新索引检查版本。官方发行包内置渠道和更新验证信息。\n- 二进制和 Docker 部署可在 Web 管理页执行服务端更新。旧候选首次转入此更新渠道时，先更换启动器或 Docker 镜像并保留状态目录，再在 Web 应用更新。\n- 桌面端支持应用内更新。Android 和 iOS 提供版本及更新日志提示。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端提供 Windows NSIS、Linux DEB 及 macOS Universal 应用。候选安装包的系统签名与公证按分发要求处理。\n- Android 提供 Debug APK 与未签名 Release APK，iOS 提供未签名设备包。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.3。\n- 服务端和桌面端可直接检查并安装官方更新。安装时自动验证签名，无需配置更新密钥。\n- Android 和 iOS 提供新版本和更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/51292786574。\n",
+  "version": "v0.1.2-rc.9",
+  "notes": "# SwiftERP 0.1.2 RC9\n\n- 将桌面 macOS Universal DMG 作业也切换到可用的 macOS 26 Intel runner，继续使用 Universal Apple target 生成完整 DMG。\n- RC8 已通过 Android、iOS、服务端 ARM64 交叉归档和其他平台构建。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端直接提供 Windows NSIS、Linux DEB 及 macOS Universal DMG 安装包。桌面端只检查版本并提醒，更新使用完整安装包。\n- Android 提供签名 Release APK，iOS 提供 Release arm64 IPA。iOS 包在未配置 Apple 分发证书时保持未签名，交付前须由 Apple 团队签名。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.9。\n- 服务端可在 Web 管理页启动全量更新并自动验证签名。桌面、Android 和 iOS 提供新版本与更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/51568428967。\n",
+  "desktop": {
+    "version": "v0.1.2-rc.9"
+  },
   "android": {
     "build": 5
   },
