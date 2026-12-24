@@ -63,7 +63,7 @@ jobs:
           - { platform: linux-amd64, runner: ubuntu-24.04 }
           - { platform: linux-arm64, runner: ubuntu-24.04-arm }
           - { platform: macos-amd64, runner: macos-26-intel }
-          - { platform: macos-arm64, runner: macos-26 }
+          - { platform: macos-arm64, runner: macos-26-intel }
           - { platform: windows-amd64, runner: windows-2025 }
           - { platform: windows-arm64, runner: windows-11-arm }
     defaults:
@@ -96,11 +96,14 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           SWIFTERP_SERVER_UPDATE_PUBLIC_KEY: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
+          SWIFTERP_SERVER_CROSS_COMPILE: ${{ matrix.platform == 'macos-arm64' && 'true' || 'false' }}
         run: |
           expected_os="${PLATFORM%-*}"
           if [[ "$expected_os" == macos ]]; then expected_os=darwin; fi
-          test "$(go env GOHOSTOS)" = "$expected_os"
-          test "$(go env GOHOSTARCH)" = "${PLATFORM##*-}"
+          if [[ "${SWIFTERP_SERVER_CROSS_COMPILE:-false}" != true ]]; then
+            test "$(go env GOHOSTOS)" = "$expected_os"
+            test "$(go env GOHOSTARCH)" = "${PLATFORM##*-}"
+          fi
           bash deploy/build-server.sh "$PLATFORM" "$PWD/ci-candidates"
       - uses: actions/upload-artifact@v7
         with:

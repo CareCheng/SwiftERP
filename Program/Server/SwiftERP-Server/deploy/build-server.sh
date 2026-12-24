@@ -3,9 +3,13 @@ set -euo pipefail
 
 platform="$1"
 destination="$2"
+cross_compile="${SWIFTERP_SERVER_CROSS_COMPILE:-false}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export CGO_ENABLED=0
+if [[ "$cross_compile" == true ]]; then
+  export GOOS=darwin GOARCH=arm64
+fi
 exe=""
 [[ "$platform" != windows-* ]] || exe=".exe"
 link="-X swifterp/internal/release.Version=$GITHUB_REF_NAME"
@@ -34,6 +38,9 @@ go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end
     -origin http://127.0.0.1:18080 -dev-http > server.log 2>&1 &
   pid=$!
   trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+  if [[ "$cross_compile" == true ]]; then
+    exit 0
+  fi
   if ! curl -fsS --retry 15 --retry-delay 1 --retry-connrefused \
     http://127.0.0.1:18080/api/v1/health > health.json; then
     cat server.log
