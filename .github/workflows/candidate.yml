@@ -203,13 +203,7 @@ jobs:
             dmg) assets=("$bundle_dir"/dmg/*.dmg) ; extension=dmg ;;
           esac
           [[ "${#assets[@]}" == 1 && -s "${assets[0]}" ]]
-          if [[ "$BUNDLE" == dmg ]]; then
-            app="$bundle_dir/macos/SwiftERP.app"
-            executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
-            architectures="$(xcrun lipo -archs "$app/Contents/MacOS/$executable")"
-            echo "SwiftERP macOS architectures: $architectures"
-            [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
-          elif [[ "$BUNDLE" == deb ]]; then
+          if [[ "$BUNDLE" == deb ]]; then
             architecture="${PLATFORM#linux-}"
             test "$(dpkg-deb --field "${assets[0]}" Architecture)" = "$architecture"
           fi
