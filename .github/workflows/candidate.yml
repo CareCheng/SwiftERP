@@ -138,7 +138,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             bundle: nsis
           - platform: macos-universal
-            runner: xcode-27
+            runner: macos-26-intel
             target: universal-apple-darwin
             bundle: dmg
     defaults:
