@@ -56,7 +56,7 @@ pub async fn desktop_update_check(
         .map_err(|error| {
             eprintln!("SwiftERP desktop update check: {error}");
             "暂时无法检查应用更新"
-        })
+        })?
         .error_for_status()
         .map_err(|error| {
             eprintln!("SwiftERP desktop update feed: {error}");
