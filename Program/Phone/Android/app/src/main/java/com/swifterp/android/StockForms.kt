@@ -11,6 +11,9 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,7 +24,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -134,6 +139,7 @@ internal fun EditorPopup(
     expired: (Throwable) -> Unit, saved: (JSONObject) -> Unit,
 ) {
     val coroutine = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
     val receipt = editor.kind == "receipt"
     val posting = receipt || editor.kind == "shipment"
     val reversing = editor.kind == "reversal"
@@ -167,13 +173,17 @@ internal fun EditorPopup(
     var barcodeFilter by remember { mutableStateOf("") }
     var unit by remember { mutableStateOf(original?.optString("unit") ?: "件") }
     var choosing by remember { mutableStateOf(if (receipt) "/suppliers" else "") }
+    var initialSupplierStep by remember { mutableStateOf(receipt) }
     var confirmed by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val pending = remember { PendingWrite() }
 
     LaunchedEffect(posting) {
-        if (posting) try { businessDate = api.clock().getString("today") }
+        if (posting) try {
+            val today = api.clock().getString("today")
+            if (businessDate.isEmpty()) businessDate = today
+        }
         catch (failure: Exception) { if (failure is CancellationException) throw failure; expired(failure); error = failure.displayMessage() }
     }
 
@@ -288,33 +298,49 @@ internal fun EditorPopup(
         posting -> "新建${types[editor.kind]}"
         reversing -> "冲销库存单据"
         product -> if (editing) "编辑商品" else "新建商品"
-        supplierForm -> if (editing) "编辑供应商" else "新增供应商"
+        supplierForm -> if (editing) "编辑供应商" else "新建供应商"
         else -> if (editing) "编辑仓库" else "新建仓库"
     }
-    Popup(title, close = { if (choosing.isNotBlank() && choosing != "/suppliers") choosing = "" else close() },
-        locked = busy, width = when {
+    val returning = choosing.isNotEmpty() && !initialSupplierStep
+    val errorLocation = remember { BringIntoViewRequester() }
+    LaunchedEffect(error) { if (error != null) errorLocation.bringIntoView() }
+    Popup(title, close = {
+        if (returning) { choosing = ""; barcodeFilter = "" } else close()
+    }, locked = busy, back = if (returning) "返回单据" to { choosing = ""; barcodeFilter = "" }
+        else if (confirmed) "返回编辑" to { confirmed = false; error = null } else null, width = when {
             choosing.isNotEmpty() -> 490; confirmed -> 690; posting -> 780
             product -> 630; supplierForm -> 580; else -> 450
         }, footer = {
             if (choosing.isEmpty()) Action(when {
                 busy -> "正在提交…"; confirmed -> "确认过账"; posting -> "核对单据"; reversing -> "确认冲销"; else -> "保存"
-            }, enabled = !busy && profileReady, primary = true, onClick = ::submit)
+            }, enabled = !busy && profileReady, primary = true, modifier = Modifier.fillMaxWidth(), onClick = ::submit)
         }) {
-        ErrorBanner(error)
+        Box(Modifier.bringIntoViewRequester(errorLocation)) { ErrorBanner(error) }
         when {
             choosing.isNotEmpty() -> {
-                if (choosing == "/suppliers") Action("跳过供应商") { supplier = null; dueDate = ""; choosing = "" }
+                if (choosing == "/suppliers") {
+                    Text("供应商为选填项。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Action(if (initialSupplierStep) "跳过供应商" else "不指定供应商", modifier = Modifier.fillMaxWidth()) {
+                        supplier = null; dueDate = ""; choosing = ""; initialSupplierStep = false
+                    }
+                }
                 ChoiceList(api, choosing, when (choosing) {
                     "/warehouses" -> scope; "/inventory" -> warehouse?.id ?: scope; else -> ""
                 }, expired, barcode = barcodeFilter, chooseGroup = if (choosing == "/inventory") { group -> addGroup(group); choosing = "" } else null) { choice ->
                     when (choosing) { "/warehouses" -> warehouse = choice; "/suppliers" -> supplier = choice; else -> add(choice.item) }
                     choosing = ""
                     barcodeFilter = ""
+                    initialSupplierStep = false
                 }
             }
             confirmed -> {
-                Text(listOf(warehouse?.label ?: "指定仓库", businessDate, supplier?.label.orEmpty()).filter(String::isNotEmpty).joinToString(" · "))
-                DraftTotals(lines)
+                Card {
+                    SectionTitle("单据信息")
+                    Text("仓库 · ${warehouse?.label ?: "指定仓库"}")
+                    Text("业务日期 · ${businessDate.ifBlank { "组织当天" }}")
+                    if (receipt) Text("供应商 · ${supplier?.label ?: "未指定"}")
+                    DraftTotals(lines)
+                }
                 lines.groupBy { it.sku to it.priceValue?.stripTrailingZeros() }.values.forEach { group ->
                     val first = group.first()
                     val quantity = group.sumOf(DraftLine::quantityValue).stripTrailingZeros().toPlainString()
@@ -328,51 +354,24 @@ internal fun EditorPopup(
                         if (refs.isNotEmpty()) Text(refs.joinToString("、"))
                     }
                 }
-                Action("返回编辑", enabled = !busy) { confirmed = false }
             }
             posting -> {
-                if (receipt) Action(supplier?.label ?: "未指定供应商 · 选择") { choosing = "/suppliers" }
-                Action(warehouse?.label ?: "选择仓库", enabled = receipt || lines.isEmpty()) { choosing = "/warehouses" }
-                DateField("业务日期", businessDate) { businessDate = it }
+                Card {
+                    SectionTitle("单据信息")
+                    if (receipt) {
+                        SelectionRow("供应商（选填）", supplier?.label ?: "未指定供应商", WorkspaceGlyph.Profile, !busy) { choosing = "/suppliers" }
+                        HorizontalDivider()
+                    }
+                    SelectionRow(if (receipt) "入库仓库" else "出库仓库", warehouse?.label ?: if (scope.isNotBlank()) "指定仓库" else "选择仓库",
+                        WorkspaceGlyph.Stock, enabled = !busy && (receipt || lines.isEmpty())) { choosing = "/warehouses" }
+                    HorizontalDivider()
+                    DateField("业务日期", businessDate, enabled = !busy, asRow = true) { businessDate = it }
+                }
+                SectionTitle(if (receipt) "商品明细" else "出库明细")
                 if (lines.isNotEmpty()) DraftTotals(lines)
-                lines.forEach { line -> key(line.key) {
-                    val visible = expanded == line.key
-                    val bring = remember { BringIntoViewRequester() }
-                    LaunchedEffect(visible) { if (visible) bring.bringIntoView() }
-                    fun replace(next: DraftLine) { lines = lines.map { if (it.key == next.key) next else it } }
-                    Box(Modifier.bringIntoViewRequester(bring)) { Card {
-                        val serial = if (receipt) line.serial else line.item.optString("serial")
-                        val description = listOf(
-                            "${line.item.catalogName()} · ${line.quantity} ${line.item.optString("unit")}",
-                            serial.ifEmpty { if (line.serialLabel.isEmpty()) "" else "待填${line.serialLabel}" },
-                            line.price.ifBlank { "待补价格" }.let { if (line.price.isBlank()) it else "¥$it" },
-                        ).filter(String::isNotEmpty).joinToString(" · ")
-                        Action("${if (visible) "收起" else "展开"} $description", enabled = !busy) {
-                            expanded = if (visible) null else line.key
-                        }
-                        if (visible) {
-                            line.item.showPresent("receiptNumber" to "入库批次", "supplier" to "来源供应商", "quantity" to "可用量")
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (line.serialLabel.isEmpty() || receipt) Column(Modifier.widthIn(max = 290.dp)) {
-                                    if (line.serialLabel.isNotEmpty()) Input(line.serialLabel, line.serial, { replace(line.copy(serial = it)) },
-                                        enabled = !busy, scanLimit = 120)
-                                    else Input("数量（${line.item.optString("unit")}）", line.quantity, { replace(line.copy(quantity = it)) },
-                                        KeyboardType.Decimal, enabled = !busy)
-                                }
-                                Column(Modifier.widthIn(max = 220.dp)) {
-                                    Input(if (receipt) "入库单价（CNY）" else "出库单价（CNY）", line.price,
-                                        { replace(line.copy(price = it)) }, KeyboardType.Decimal, enabled = !busy)
-                                }
-                            }
-                            CustomFieldInputs(line.fields, !busy, if (receipt) "入库信息" else "附加信息", locked = line.locked) {
-                                replace(line.copy(fields = it))
-                            }
-                            Action("移除商品", enabled = !busy) { lines = lines.filter { it.key != line.key }; expanded = null }
-                        }
-                    } }
-                } }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Action(if (receipt) "添加商品" else "添加库存批次", enabled = lines.size < 50 && !busy) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action(if (receipt) "添加商品" else "添加库存批次", enabled = lines.size < 50 && !busy,
+                        modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Plus) {
                         barcodeFilter = ""; choosing = if (receipt) "/products" else "/inventory"
                     }
                     if (receipt) ScanButton("扫码匹配商品", 100, lines.size < 50 && !busy) { value ->
@@ -392,24 +391,84 @@ internal fun EditorPopup(
                         }
                     }
                 }
-                if (supplier != null) DateField("付款到期日", dueDate) { dueDate = it }
-                Input("单据备注", note, { note = it })
+                lines.forEach { line -> key(line.key) {
+                    val visible = expanded == line.key
+                    val bring = remember { BringIntoViewRequester() }
+                    LaunchedEffect(visible) { if (visible) bring.bringIntoView() }
+                    fun replace(next: DraftLine) { lines = lines.map { if (it.key == next.key) next else it } }
+                    Box(Modifier.bringIntoViewRequester(bring)) { Card {
+                        val serial = if (receipt) line.serial else line.item.optString("serial")
+                        val description = listOf(
+                            "${line.quantity} ${line.item.optString("unit")}",
+                            line.price.ifBlank { "待补价格" }.let { if (line.price.isBlank()) it else "¥$it" },
+                            serial.ifEmpty { if (line.serialLabel.isEmpty()) "" else "待填${line.serialLabel}" },
+                        ).filter(String::isNotEmpty).joinToString(" · ")
+                        SelectionRow(line.item.catalogName(), description, enabled = !busy) {
+                            expanded = if (visible) null else line.key
+                        }
+                        if (visible) {
+                            line.item.showPresent("receiptNumber" to "入库批次", "supplier" to "来源供应商", "quantity" to "可用量")
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (line.serialLabel.isEmpty() || receipt) Column(Modifier.widthIn(max = 290.dp)) {
+                                    if (line.serialLabel.isNotEmpty()) Input(line.serialLabel, line.serial, { replace(line.copy(serial = it)) },
+                                        enabled = !busy, scanLimit = 120)
+                                    else Input("数量（${line.item.optString("unit")}）", line.quantity, { replace(line.copy(quantity = it)) },
+                                        KeyboardType.Decimal, enabled = !busy)
+                                }
+                                Column(Modifier.widthIn(max = 220.dp)) {
+                                    Input(if (receipt) "入库单价（CNY）" else "出库单价（CNY）", line.price,
+                                        { replace(line.copy(price = it)) }, KeyboardType.Decimal, enabled = !busy)
+                                }
+                            }
+                            CustomFieldInputs(line.fields, !busy, if (receipt) "入库信息" else "附加信息", locked = line.locked) {
+                                replace(line.copy(fields = it))
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { lines = lines.filter { it.key != line.key }; expanded = null }, enabled = !busy) {
+                                    Text("移除明细", color = MaterialTheme.colorScheme.error)
+                                }
+                                if (receipt) Action("确定", primary = true, modifier = Modifier.weight(1f), enabled = !busy) {
+                                    focus.clearFocus()
+                                    expanded = null
+                                }
+                            }
+                        }
+                    } }
+                } }
+                Card {
+                    SectionTitle("附加信息")
+                    if (supplier != null) DateField("付款到期日", dueDate, enabled = !busy, asRow = true) { dueDate = it }
+                    Input("单据备注", note, { note = it }, enabled = !busy)
+                }
             }
             reversing -> {
                 Text("${original?.optString("number")} · ${original?.optString("warehouse")} · ${original?.objects("lines")?.size} 项商品")
                 Input("冲销原因", note, { note = it }, enabled = !busy)
             }
             else -> {
-                Input(when { product -> "商品名称"; supplierForm -> "供应商名称"; else -> "仓库名称" }, name, { name = it }, enabled = !busy)
-                if (!product && code.isNotEmpty()) Text("编码 $code")
-                if (!product && !supplierForm) Input("仓库地址", address, { address = it }, enabled = !busy)
-                if (product) {
-                    Input("基本单位", unit, { unit = it }, enabled = !busy)
-                    GlassToggle("入库时录入每件 SN", serialTracking) {
-                        serialTracking = it
-                        if (it && serialLabel.isBlank()) serialLabel = "SN 码"
+                Card {
+                    SectionTitle("基本资料")
+                    Input(when { product -> "商品名称"; supplierForm -> "供应商名称"; else -> "仓库名称" }, name, { name = it }, enabled = !busy)
+                    if (!product) Text(if (code.isNotEmpty()) "编码 $code" else "编码由系统生成", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!product && !supplierForm) Input("仓库地址", address, { address = it }, enabled = !busy)
+                    if (supplierForm) {
+                        Input("联系人", contact, { contact = it }, enabled = !busy)
+                        Input("电话", phone, { phone = it }, KeyboardType.Phone, enabled = !busy)
+                        Input("备注", note, { note = it }, enabled = !busy)
                     }
-                    if (serialTracking) Input("按件码名称", serialLabel, { serialLabel = it }, enabled = !busy)
+                    if (product) {
+                        Input("基本单位", unit, { unit = it }, enabled = !busy)
+                        GlassToggle("入库时录入每件 SN", serialTracking, enabled = !busy) {
+                            serialTracking = it
+                            if (it && serialLabel.isBlank()) serialLabel = "SN 码"
+                        }
+                        if (serialTracking) Input("按件码名称", serialLabel, { serialLabel = it }, enabled = !busy)
+                    }
+                }
+                if (product) {
+                    SectionTitle("商品规格")
+                    if (!editing) Text("保存后自动生成 SKU", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (variants.size > 1 || productBarcode.isNotEmpty()) Input("商品通用码", productBarcode, { productBarcode = it },
                         enabled = !busy, scanLimit = 100)
                     variants.forEach { variant -> key(variant.key) {
@@ -427,9 +486,6 @@ internal fun EditorPopup(
                     CustomFieldInputs(receiptFields, !busy, "入库信息模板") { receiptFields = it }
                 }
                 if (supplierForm) {
-                    Input("联系人", contact, { contact = it }, enabled = !busy)
-                    Input("电话", phone, { phone = it }, enabled = !busy)
-                    Input("备注", note, { note = it }, enabled = !busy)
                     ReceivingInputs(accounts, !busy && profileReady) { accounts = it }
                     CustomFieldInputs(customFields, !busy) { customFields = it }
                 }

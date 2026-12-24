@@ -41,7 +41,7 @@ export function SearchBox({ value, onChange, label = '搜索', placeholder }) {
   </label>
 }
 
-export function Picker({ label, selected, choose, chooseGroup, options, resource, scope, placeholder = '请选择', disabled }) {
+export function Picker({ label, selected, choose, chooseGroup, options, resource, scope, placeholder = '请选择', disabled, floating }) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState({ items: [] })
@@ -66,11 +66,13 @@ export function Picker({ label, selected, choose, chooseGroup, options, resource
   }, [resource, open, search, cursor, scope])
   useEffect(() => {
     if (!open) return
-    popover.current.querySelector('input, button')?.focus({ preventScroll: true })
+    const first = popover.current.querySelector(floating ? '[aria-pressed="true"]' : 'input, button') ||
+      popover.current.querySelector('button')
+    first?.focus({ preventScroll: true })
     const dismiss = event => { if (!root.current?.contains(event.target)) setOpen(false) }
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
-  }, [open])
+  }, [open, floating])
   const items = options || page.items.map(item => ({
     value: item.id, label: item.name, item,
     detail: (resource === '/products' ? [item.specification, item.barcode || item.productBarcode, item.unit] :
@@ -85,20 +87,35 @@ export function Picker({ label, selected, choose, chooseGroup, options, resource
     group.push(item)
     groups.set(key, group)
   }
-  return <div className="field picker" ref={root} onKeyDown={event => {
+  return <div className={`field picker${floating ? ' picker-floating' : ''}`} ref={root} onBlur={event => {
+    if (floating && !event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+  }} onKeyDown={event => {
     if (open && event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
       setOpen(false)
       trigger.current.focus()
     }
+    if (floating && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      if (!open && ['Home', 'End'].includes(event.key)) return
+      event.preventDefault()
+      if (!open) {
+        setOpen(true)
+        return
+      }
+      const rows = Array.from(popover.current.querySelectorAll('.picker-items button'))
+      const index = rows.indexOf(document.activeElement)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1
+        : (Math.max(index, 0) + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length
+      rows[next]?.focus()
+    }
   }}>
     {label && <span>{label}</span>}
-    <button type="button" ref={trigger} className="picker-trigger" aria-expanded={open} aria-controls={listID} disabled={disabled}
+    <button type="button" ref={trigger} className="picker-trigger" aria-expanded={open} aria-controls={open ? listID : undefined} disabled={disabled}
       aria-label={`${label || placeholder}${selected ? `，${selected.label}` : ''}`}
       onClick={() => { if (!open) { setCursor(''); setSearch(''); setPage({ items: [] }); setError(null) }; setOpen(!open) }}>
       <span className="picker-option">{selected?.detail ? <><strong>{selected.label}</strong><small>{selected.detail}</small></> :
-        selected?.label || placeholder}</span><ChevronDown size={16} />
+        selected?.label || placeholder}</span><ChevronDown size={16} aria-hidden="true" />
     </button>
     {open && <div className="picker-popover" ref={popover} id={listID} role="group" aria-label={label || placeholder}>
       {resource && <SearchBox value={search} onChange={text => { setSearch(text); setCursor('') }} label={resource === '/products' ? '搜索名称、SKU 或条码' : resource === '/suppliers' ? '搜索名称、联系人或电话' : resource === '/inventory' ? '搜索商品、供应商、SN 或批次' : '搜索仓库名称或地址'} />}

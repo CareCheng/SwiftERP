@@ -1,12 +1,15 @@
-use serde::Serialize;
-use std::{sync::Mutex, time::Duration};
-use tauri::{AppHandle, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tauri::AppHandle;
 
 const UPDATE_FEED: &str = "https://raw.githubusercontent.com/CareCheng/SwiftERP/update-feed";
 
-#[derive(Default)]
-pub struct PendingUpdate(Mutex<Option<Update>>);
+#[derive(Deserialize)]
+struct ClientUpdateManifest {
+    version: String,
+    #[serde(default)]
+    notes: String,
+}
 
 #[derive(Serialize)]
 pub struct UpdateStatus {
@@ -14,88 +17,77 @@ pub struct UpdateStatus {
     current: String,
     version: Option<String>,
     notes: Option<String>,
+    #[serde(rename = "releaseUrl")]
+    release_url: Option<String>,
+}
+
+fn version_key(value: &str) -> Option<(u64, u64, u64, bool, u64)> {
+    let (base, candidate) = value
+        .split_once("-rc.")
+        .map_or((value, None), |(base, number)| (base, Some(number)));
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let candidate_number = candidate.map_or(Some(0), |number| number.parse().ok())?;
+    Some((major, minor, patch, candidate.is_none(), candidate_number))
 }
 
 #[tauri::command]
 pub async fn desktop_update_check(
     app: AppHandle,
-    pending: State<'_, PendingUpdate>,
     candidate: Option<bool>,
 ) -> Result<UpdateStatus, String> {
-    let version = &app.package_info().version;
-    let available = app
-        .config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|value| value.get("pubkey"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|key| !key.is_empty());
-    let mut status = UpdateStatus {
-        available,
-        current: version.to_string(),
-        version: None,
-        notes: None,
-    };
-    if !available {
-        return Ok(status);
-    }
-    let channel = if candidate.unwrap_or_else(|| !version.pre.is_empty()) {
-        "rc"
-    } else {
-        "stable"
-    };
-    let address = format!("{UPDATE_FEED}/{channel}/desktop-update.json");
-    let mut update = app
-        .updater_builder()
-        .endpoints(vec![address.parse().map_err(|_| "更新地址无效")?])
-        .map_err(|_| "更新地址无效")?
+    let current = app.package_info().version.to_string();
+    let include_candidates = candidate.unwrap_or_else(|| current.contains("-rc."));
+    let channel = if include_candidates { "rc" } else { "stable" };
+    let address = format!("{UPDATE_FEED}/{channel}/client-updates.json");
+    let manifest = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|_| "桌面更新配置无效")?
-        .check()
+        .map_err(|_| "更新检查配置无效")?
+        .get(address)
+        .header("User-Agent", "SwiftERP")
+        .send()
         .await
         .map_err(|error| {
             eprintln!("SwiftERP desktop update check: {error}");
-            "暂时无法检查桌面应用更新"
+            "暂时无法检查应用更新"
+        })
+        .error_for_status()
+        .map_err(|error| {
+            eprintln!("SwiftERP desktop update feed: {error}");
+            "暂时无法读取官方版本信息"
+        })?
+        .json::<ClientUpdateManifest>()
+        .await
+        .map_err(|error| {
+            eprintln!("SwiftERP desktop update manifest: {error}");
+            "官方版本信息格式无效"
         })?;
-    if let Some(ref mut next) = update {
-        let prefix = format!(
-            "/CareCheng/SwiftERP/releases/download/v{}/SwiftERP-update-",
-            next.version
-        );
-        if next.download_url.scheme() != "https"
-            || next.download_url.host_str() != Some("github.com")
-            || next.download_url.username() != ""
-            || !next.download_url.path().starts_with(&prefix)
-        {
-            return Err("桌面更新附件地址无效".into());
-        }
-        next.timeout = Some(Duration::from_secs(600));
-        status.version = Some(next.version.clone());
-        status.notes = next.body.clone();
+    let latest = manifest
+        .version
+        .strip_prefix('v')
+        .ok_or("官方版本标签无效")?;
+    let latest_key = version_key(latest).ok_or("官方版本号无效")?;
+    let current_key = version_key(&current).ok_or("当前版本号无效")?;
+    if !include_candidates && latest.contains("-rc.") {
+        return Err("稳定更新渠道返回了候选版本".into());
     }
-    *pending.0.lock().map_err(|_| "更新状态不可用")? = update;
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn desktop_update_install(
-    app: AppHandle,
-    pending: State<'_, PendingUpdate>,
-    version: String,
-) -> Result<(), String> {
-    let update = {
-        let mut slot = pending.0.lock().map_err(|_| "更新状态不可用")?;
-        if slot.as_ref().is_none_or(|next| next.version != version) {
-            return Err("更新计划已失效，请重新检查".into());
-        }
-        slot.take().unwrap()
-    };
-    if let Err(error) = update.download_and_install(|_, _| {}, || {}).await {
-        eprintln!("SwiftERP desktop update install: {error}");
-        *pending.0.lock().map_err(|_| "更新状态不可用")? = Some(update);
-        return Err("安装更新失败，请检查网络、签名及系统安装权限".into());
-    }
-    app.restart()
+    let newer = latest_key > current_key;
+    Ok(UpdateStatus {
+        available: true,
+        current,
+        version: newer.then(|| latest.to_owned()),
+        notes: newer.then_some(manifest.notes),
+        release_url: newer.then(|| {
+            format!(
+                "https://github.com/CareCheng/SwiftERP/releases/tag/{}",
+                manifest.version
+            )
+        }),
+    })
 }

@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,6 +23,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -227,12 +231,13 @@ internal fun SettlementPopup(api: SwiftApi, warehouse: String, limits: Settlemen
         copied = "${label}已复制"
     }
 
-    Popup(if (choosing) "选择供应商" else "供应商结算", { if (choosing) choosing = false else close() }, busy, width = 670,
+    Popup(if (choosing) "选择供应商" else if (ready) "核对付款资料" else "供应商结算",
+        { if (choosing) choosing = false else close() }, busy, width = 670,
+        back = if (choosing) "返回结算" to { choosing = false } else if (ready) "返回核对" to { ready = false } else null,
         footer = {
             if (!choosing) {
-                if (ready) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Action("返回核对", enabled = !busy) { ready = false }
-                    Action("确认已付款并登记", primary = true, enabled = valid && !busy) {
+                if (ready) {
+                    Action("确认已付款并登记", primary = true, modifier = Modifier.fillMaxWidth(), enabled = valid && !busy) {
                         val path = "/finance/settlements"
                         val body = json("supplierId" to supplier?.id.orEmpty(), "warehouseId" to warehouse,
                             "documentIds" to JSONArray(ids.toList()), "amount" to amount, "method" to (account?.method ?: method),
@@ -247,7 +252,7 @@ internal fun SettlementPopup(api: SwiftApi, warehouse: String, limits: Settlemen
                             finally { busy = false }
                         }
                     }
-                } else Action("查看付款资料", primary = true, enabled = valid && !busy) { ready = true }
+                } else Action("查看付款资料", primary = true, modifier = Modifier.fillMaxWidth(), enabled = valid && !busy) { ready = true }
             }
         }) {
         ErrorBanner(error)
@@ -257,22 +262,31 @@ internal fun SettlementPopup(api: SwiftApi, warehouse: String, limits: Settlemen
                 supplier = it; version = null; rows = emptyList(); ids = emptySet(); entered = null; cursor = ""
             }
         } else if (!ready) {
-            Action(supplier?.label ?: "选择供应商", enabled = !busy) { choosing = true }
+            Card {
+                SelectionRow("供应商", supplier?.label ?: "选择供应商", WorkspaceGlyph.Profile, !busy) { choosing = true }
+            }
             if (supplier != null) {
-                Action("选择前 ${minOf(rows.size, 50)} 张入库单", enabled = rows.isNotEmpty() && !busy) {
-                    ids = rows.take(50).map { it.getString("id") }.toSet(); entered = null
+                if (selected.isNotEmpty()) Card {
+                    SectionTitle("已选 ${selected.size} 张入库单")
+                    Input("本次付款金额（CNY）", amount, { entered = it }, KeyboardType.Decimal, enabled = !busy)
                 }
-                rows.forEach { row ->
-                    val id = row.getString("id")
-                    Card {
-                        if (!busy && (ids.size < 50 || id in ids)) GlassToggle("${row.optString("number")}　¥${row.optString("outstanding")}", id in ids) {
+                Card {
+                    SectionTitle("待付款入库单")
+                    if (rows.isEmpty() && error == null) Text(if (busy) "正在加载…" else "所选范围没有待付款入库单。")
+                    if (rows.isNotEmpty()) TextButton(onClick = {
+                        ids = rows.take(50).map { it.getString("id") }.toSet(); entered = null
+                    }, enabled = !busy) { Text("选择前 ${minOf(rows.size, 50)} 张入库单") }
+                    rows.forEach { row ->
+                        val id = row.getString("id")
+                        HorizontalDivider()
+                        GlassToggle("${row.optString("number")} · ¥${row.optString("outstanding")}", id in ids,
+                            enabled = !busy && (ids.size < 50 || id in ids)) {
                             ids = if (it) ids + id else ids - id
                             entered = null
-                        } else Text("${row.optString("number")}　¥${row.optString("outstanding")}")
-                        Text("${row.optString("businessDate")}　${row.optString("warehouse")}")
+                        }
+                        Text("${row.optString("businessDate")} · ${row.optString("warehouse")}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if (rows.isEmpty() && !busy && error == null) Text("所选范围没有待付款入库单。")
                 if (cursor.isNotEmpty()) Action("加载更多", enabled = !busy) {
                     scope.launch {
                         busy = true
@@ -285,34 +299,45 @@ internal fun SettlementPopup(api: SwiftApi, warehouse: String, limits: Settlemen
                         finally { busy = false }
                     }
                 }
-                if (selected.isNotEmpty()) Input("本次付款金额（CNY）", amount, { entered = it }, KeyboardType.Decimal, enabled = !busy)
             }
         } else {
-            Text("本次付款 ¥$amount", fontWeight = FontWeight.Bold)
-            Action("复制金额") { copy("金额", amount) }
-            var remaining = amountValue
-            selected.forEach { row ->
-                val allocation = minOf(remaining, row.getString("outstanding").toBigDecimal())
-                remaining -= allocation
-                if (allocation > BigDecimal.ZERO) Text("${row.getString("number")}　¥${allocation.toPlainString()}")
-            }
-            MenuField("收款资料", accountIndex, mapOf("" to "手动选择付款方式") +
-                accounts.mapIndexedNotNull { i, row ->
-                    if (row.disabled) null else i.toString() to "${receivingMethods[row.method]}　${row.name}"
-                }.toMap(), !busy) { accountIndex = it }
-            if (account != null) {
-                Text(account.name, fontWeight = FontWeight.Bold)
-                if (account.bank.isNotEmpty()) Text(account.bank)
-                if (account.account.isNotEmpty()) {
-                    Text(account.account)
-                    Action("复制账号") { copy("账号", account.account) }
+            Card {
+                SectionTitle("本次付款")
+                Text("¥$amount", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary)
+                TextButton(onClick = { copy("金额", amount) }, enabled = !busy) { Text("复制金额") }
+                HorizontalDivider()
+                SectionTitle("金额分摊")
+                var remaining = amountValue
+                selected.forEach { row ->
+                    val allocation = minOf(remaining, row.getString("outstanding").toBigDecimal())
+                    remaining -= allocation
+                    if (allocation > BigDecimal.ZERO) Text("${row.getString("number")} · ¥${allocation.toPlainString()}")
                 }
-                if (account.qr.isNotEmpty()) PaymentCode(account.qr)
-            } else MenuField("付款方式", method, paymentMethods, !busy) { method = it }
-            if (copied.isNotEmpty()) Text(copied)
-            Input("付款流水号", reference, { reference = it }, enabled = !busy)
-            Input("备注", note, { note = it }, enabled = !busy)
-            Text("在付款 App 核对收款人和金额。确认已付款后再登记。")
+            }
+            Card {
+                SectionTitle("收款资料")
+                MenuField("收款账户", accountIndex, mapOf("" to "手动选择付款方式") +
+                    accounts.mapIndexedNotNull { i, row ->
+                        if (row.disabled) null else i.toString() to "${receivingMethods[row.method]} · ${row.name}"
+                    }.toMap(), !busy) { accountIndex = it }
+                if (account != null) {
+                    Text(account.name, fontWeight = FontWeight.Bold)
+                    if (account.bank.isNotEmpty()) Text(account.bank)
+                    if (account.account.isNotEmpty()) {
+                        Text(account.account)
+                        TextButton(onClick = { copy("账号", account.account) }, enabled = !busy) { Text("复制账号") }
+                    }
+                    if (account.qr.isNotEmpty()) PaymentCode(account.qr)
+                } else MenuField("付款方式", method, paymentMethods, !busy) { method = it }
+                if (copied.isNotEmpty()) Text(copied)
+            }
+            Card {
+                SectionTitle("付款登记")
+                Input("付款流水号", reference, { reference = it }, enabled = !busy)
+                Input("备注", note, { note = it }, enabled = !busy)
+                Text("在付款 App 核对收款人和金额。确认已付款后再登记。", style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

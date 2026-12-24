@@ -36,8 +36,7 @@ def rank(version):
 
 version = rank(tag)
 mobile = candidates / "client-updates.json"
-desktop = candidates / "desktop-update.json"
-if json.loads(mobile.read_bytes())["version"] != tag or json.loads(desktop.read_bytes())["version"] != tag[1:]:
+if json.loads(mobile.read_bytes())["version"] != tag:
     raise SystemExit("Update manifest version does not match the published tag")
 
 history = root / "versions" / tag
@@ -50,7 +49,6 @@ for channel in (["stable", "rc"] if version[3] else ["rc"]):
         continue
     target.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(mobile, current)
-    shutil.copyfile(desktop, target / desktop.name)
 PY
 
 git -C "$feed" add --all

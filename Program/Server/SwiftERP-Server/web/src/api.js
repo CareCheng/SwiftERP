@@ -30,7 +30,7 @@ export function newRequestKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(20)), value => value.toString(16).padStart(2, '0')).join('')
 }
 
-export async function api(path, { method = 'GET', body, key, version } = {}) {
+export async function api(path, { method = 'GET', body, key, version, timeout = 15_000 } = {}) {
   const headers = {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (key) headers['Idempotency-Key'] = key
@@ -46,7 +46,7 @@ export async function api(path, { method = 'GET', body, key, version } = {}) {
     } else {
       const response = await fetch(`/api/v1${path}`, {
         method, headers, body: JSON.stringify(body), credentials: 'same-origin',
-        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(15_000),
+        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeout),
       })
       status = response.status
       result = status === 204 ? null : await response.json()

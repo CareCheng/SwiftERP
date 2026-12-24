@@ -187,10 +187,11 @@ struct SettlementEditor: View {
     }
 
     var body: some View {
-        SwiftSheet(title: choosing ? "选择供应商" : "供应商结算", locked: busy, width: 670,
+        SwiftSheet(title: choosing ? "选择供应商" : stage ? "核对付款资料" : "供应商结算", locked: busy, width: 670,
             close: { if choosing { choosing = false } else { close() } },
             primaryTitle: choosing ? nil : stage ? "确认已付款并登记" : "查看付款资料", primaryDisabled: !valid,
-            primaryAction: { if stage { Task { await register() } } else { stage = true } }) {
+            primaryAction: { if stage { Task { await register() } } else { stage = true } },
+            back: choosing ? ("返回结算", { choosing = false }) : stage ? ("返回核对", { stage = false }) : nil) {
             ErrorMessage(message: problem)
             if choosing {
                 ChoiceList(api: api, path: "/suppliers", warehouse: warehouse) { record in
@@ -215,65 +216,89 @@ struct SettlementEditor: View {
     }
 
     private var selection: some View {
-        Group {
-            Button(supplier?.name ?? "选择供应商") { choosing = true }.buttonStyle(SwiftAction()).disabled(busy)
-            if supplier != nil {
-                Button("选择前 \(min(receipts.count, 50)) 张入库单") {
-                    selected = Set(receipts.prefix(50).map(\.id))
-                    entered = nil
-                }.buttonStyle(SwiftAction()).disabled(busy || receipts.isEmpty)
-                ForEach(receipts) { row in
-                    Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { checked in
-                        if checked { selected.insert(row.id) } else { selected.remove(row.id) }
-                        entered = nil
-                    })) {
-                        VStack(alignment: .leading) {
-                            Text("\(row.number ?? "")　¥\(row.outstanding ?? "")").font(.headline)
-                            Text([row.businessDate, row.warehouse].compactMap { $0 }.joined(separator: "　")).font(.caption)
-                        }
-                    }.disabled(busy || (selected.count >= 50 && !selected.contains(row.id)))
-                }
-                if let cursor { Button("加载更多") { Task { await load(after: cursor) } }.buttonStyle(SwiftAction()).disabled(busy) }
-                if receipts.isEmpty && !busy && problem == nil { Text("所选范围没有待付款入库单。") }
+        VStack(alignment: .leading, spacing: 12) {
+            SwiftCard {
+                WorkspaceRow(title: "供应商", value: supplier?.name ?? "选择供应商", icon: "person.crop.circle") { choosing = true }
+            }
+            if let supplier {
                 if !selected.isEmpty {
-                    SwiftField(label: "本次付款金额（CNY）", value: Binding(get: { amount }, set: { entered = $0 }))
+                    SwiftCard {
+                        SectionHeading("已选 \(picked.count) 张入库单")
+                        SwiftField(label: "本次付款金额（CNY）", value: Binding(get: { amount }, set: { entered = $0 }))
+                    }
+                }
+                SwiftCard {
+                    SectionHeading("待付款入库单")
+                    if receipts.isEmpty {
+                        if busy { ProgressView("正在加载 \(supplier.name ?? "") 的入库单") }
+                        else if problem == nil { Text("所选范围没有待付款入库单。").foregroundStyle(.secondary) }
+                    } else {
+                        Button("选择前 \(min(receipts.count, 50)) 张入库单") {
+                            selected = Set(receipts.prefix(50).map(\.id))
+                            entered = nil
+                        }.frame(minHeight: 44)
+                    }
+                    ForEach(receipts) { row in
+                        Divider()
+                        Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { checked in
+                            if checked { selected.insert(row.id) } else { selected.remove(row.id) }
+                            entered = nil
+                        })) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(row.number ?? "") · ¥\(row.outstanding ?? "")").font(.subheadline.weight(.semibold)).monospacedDigit()
+                                Text([row.businessDate, row.warehouse].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.disabled(selected.count >= 50 && !selected.contains(row.id))
+                    }
+                    if let cursor { Button("加载更多") { Task { await load(after: cursor) } }.frame(minHeight: 44) }
                 }
             }
-        }
+        }.disabled(busy)
     }
 
     private var payment: some View {
-        Group {
-            Text("本次付款 ¥\(amount)").font(.title2)
-            Button("复制金额") { copy("金额", amount) }.buttonStyle(SwiftAction())
-            ForEach(allocations.indices, id: \.self) { index in
-                let (row, total) = allocations[index]
-                Text("\(row.number ?? "")　¥\(formatted(total))")
-            }
-            Picker("收款资料", selection: $accountIndex) {
-                Text("手动选择付款方式").tag(-1)
-                ForEach(Array((details?.accounts ?? []).enumerated()), id: \.offset) { index, row in
-                    if !row.disabled { Text("\(receivingMethods[row.method] ?? row.method)　\(row.name)").tag(index) }
+        VStack(alignment: .leading, spacing: 12) {
+            SwiftCard {
+                SectionHeading("本次付款")
+                Text("¥\(amount)").font(.title.bold().monospacedDigit()).foregroundStyle(Palette.accent)
+                Button("复制金额") { copy("金额", amount) }.frame(minHeight: 44)
+                Divider()
+                SectionHeading("金额分摊")
+                ForEach(allocations.indices, id: \.self) { index in
+                    let (row, total) = allocations[index]
+                    LabeledContent(row.number ?? "", value: "¥\(formatted(total))").monospacedDigit()
                 }
             }
-            if let account {
-                Text(account.name).font(.headline)
-                if !account.bank.isEmpty { Text(account.bank) }
-                if !account.account.isEmpty {
-                    Text(account.account).textSelection(.enabled)
-                    Button("复制账号") { copy("账号", account.account) }.buttonStyle(SwiftAction())
+            SwiftCard {
+                SectionHeading("收款资料")
+                Picker("收款账户", selection: $accountIndex) {
+                    Text("手动选择付款方式").tag(-1)
+                    ForEach(Array((details?.accounts ?? []).enumerated()), id: \.offset) { index, row in
+                        if !row.disabled { Text("\(receivingMethods[row.method] ?? row.method) · \(row.name)").tag(index) }
+                    }
                 }
-                if !account.qr.isEmpty { PaymentCode(payload: account.qr) }
-            } else {
-                Picker("付款方式", selection: $method) {
-                    ForEach(settlementMethods.keys.sorted(), id: \.self) { name in Text(settlementMethods[name] ?? name).tag(name) }
+                if let account {
+                    Text(account.name).font(.headline)
+                    if !account.bank.isEmpty { Text(account.bank) }
+                    if !account.account.isEmpty {
+                        Text(account.account).monospacedDigit().textSelection(.enabled)
+                        Button("复制账号") { copy("账号", account.account) }.frame(minHeight: 44)
+                    }
+                    if !account.qr.isEmpty { PaymentCode(payload: account.qr) }
+                } else {
+                    Picker("付款方式", selection: $method) {
+                        ForEach(settlementMethods.keys.sorted(), id: \.self) { name in Text(settlementMethods[name] ?? name).tag(name) }
+                    }
                 }
+                if let copied { Text(copied).foregroundStyle(.secondary) }
             }
-            if let copied { Text(copied).foregroundStyle(.secondary) }
-            SwiftField(label: "付款流水号", value: $reference)
-            SwiftField(label: "备注", value: $note)
-            Text("在付款 App 核对收款人和金额。确认已付款后再登记。").font(.footnote)
-            Button("返回核对") { stage = false }.buttonStyle(SwiftAction())
+            SwiftCard {
+                SectionHeading("付款登记")
+                SwiftField(label: "付款流水号", value: $reference)
+                SwiftField(label: "备注", value: $note)
+                Text("在付款 App 核对收款人和金额。确认已付款后再登记。").font(.footnote)
+            }
         }.disabled(busy)
     }
 

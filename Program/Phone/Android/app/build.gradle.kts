@@ -14,6 +14,7 @@ val passkeyStatements = if (passkeyOrigin == null) "[]" else {
     }
     """[{\"include\":\"${passkeyOrigin.trimEnd('/')}/.well-known/assetlinks.json\"}]"""
 }
+val releaseKeystore = providers.gradleProperty("swifterpReleaseKeystore").orNull
 
 android {
     namespace = "com.swifterp.android"
@@ -39,6 +40,22 @@ android {
         buildConfigField("boolean", "UPDATE_CANDIDATE",
             providers.gradleProperty("swifterpUpdateCandidate").orElse("false").get().toBooleanStrict().toString())
         resValue("string", "swifterp_passkey_assets", passkeyStatements)
+    }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storeType = "PKCS12"
+                storePassword = providers.gradleProperty("swifterpReleaseStorePassword").orNull
+                keyAlias = providers.gradleProperty("swifterpReleaseKeyAlias").orNull
+                keyPassword = providers.gradleProperty("swifterpReleaseKeyPassword").orNull
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
+        }
     }
     buildFeatures {
         compose = true

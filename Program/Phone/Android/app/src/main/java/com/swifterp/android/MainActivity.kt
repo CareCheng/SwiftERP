@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,10 +38,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.PermanentDrawerSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,15 +69,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
@@ -229,72 +248,85 @@ private fun Gateway(model: WorkspaceModel) {
     }
     val configuring = model.configuring
     BackHandler(configuring && model.address.isNotBlank() && !busy) { model.configuring = false }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 28.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Card(Modifier.widthIn(max = 480.dp)) {
-            BrandTitle()
-            Title(if (configuring) "连接服务端" else if (attempt != null) "两步验证" else "登录工作台")
-            Text(if (configuring) "使用管理员提供的 SwiftERP 服务端地址。" else model.address,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            ErrorBanner(problem)
-            if (configuring) {
-                Input("服务端地址", address, { address = it }, KeyboardType.Uri, enabled = !busy)
-            } else if (attempt != null) {
-                FactorChooser(attempt!!.getJSONArray("methods").stringValues(), method, { method = it; code = "" }, code, { code = it }, !busy)
-            } else {
-                Input("用户", username, { username = it }, enabled = !busy)
-                Input("密码", secret, { secret = it }, KeyboardType.Password, secret = true, enabled = !busy)
-            }
-            Action(if (busy) "正在连接…" else if (configuring) "验证并保存" else if (attempt != null) "验证并登录" else "登录",
-                primary = true, modifier = Modifier.fillMaxWidth(), enabled = !busy &&
-                    if (configuring) address.isNotBlank() else if (attempt != null) method == "passkey" || code.isNotBlank() else username.isNotBlank() && secret.isNotBlank()) {
-                if (attempt != null && method == "passkey") signInWithPasskey(false)
-                else coroutine.launch {
-                    busy = true
-                    problem = null
-                    try {
-                        if (configuring) {
-                            val previous = model.address
-                            model.address = model.api.configure(address)
-                            if (previous != model.address) model.session = null
-                            model.configuring = false
-                        } else {
-                            val pending = attempt
-                            val result = if (pending == null) model.api.login(username, secret) else model.api.accountRequest(
-                                "/session/verify", json("attempt" to pending.getString("attempt"), "client" to "app",
-                                    "method" to method, "code" to code), authenticated = false,
-                            )
-                            if (result.has("attempt")) {
-                                attempt = result
-                                method = result.getJSONArray("methods").stringValues().firstOrNull().orEmpty()
-                            } else model.session = model.api.acceptSession(result)
-                            secret = ""
+        Column(Modifier.widthIn(max = 440.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Box(Modifier.padding(start = 4.dp)) { BrandTitle() }
+            Card {
+                Title(if (configuring) "连接服务端" else if (attempt != null) "两步验证" else "登录工作台")
+                if (configuring) Text("输入管理员提供的服务端地址。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ErrorBanner(problem)
+                if (configuring) {
+                    Input("服务端地址", address, { address = it }, KeyboardType.Uri, enabled = !busy)
+                } else if (attempt != null) {
+                    FactorChooser(attempt!!.getJSONArray("methods").stringValues(), method, { method = it; code = "" }, code, { code = it }, !busy)
+                } else {
+                    Input("用户", username, { username = it }, enabled = !busy)
+                    Input("密码", secret, { secret = it }, KeyboardType.Password, secret = true, enabled = !busy)
+                }
+                Action(if (busy) { if (configuring) "正在验证地址…" else "正在验证身份…" }
+                    else if (configuring) "验证并保存" else if (attempt != null) "验证并登录" else "登录",
+                    primary = true, modifier = Modifier.fillMaxWidth(), enabled = !busy &&
+                        if (configuring) address.isNotBlank() else if (attempt != null) method == "passkey" || code.isNotBlank() else username.isNotBlank() && secret.isNotBlank()) {
+                    if (attempt != null && method == "passkey") signInWithPasskey(false)
+                    else coroutine.launch {
+                        busy = true
+                        problem = null
+                        try {
+                            if (configuring) {
+                                val previous = model.address
+                                model.address = model.api.configure(address)
+                                if (previous != model.address) model.session = null
+                                model.configuring = false
+                            } else {
+                                val pending = attempt
+                                val result = if (pending == null) model.api.login(username, secret) else model.api.accountRequest(
+                                    "/session/verify", json("attempt" to pending.getString("attempt"), "client" to "app",
+                                        "method" to method, "code" to code), authenticated = false,
+                                )
+                                if (result.has("attempt")) {
+                                    attempt = result
+                                    method = result.getJSONArray("methods").stringValues().firstOrNull().orEmpty()
+                                } else model.session = model.api.acceptSession(result)
+                                secret = ""
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            problem = failure.displayMessage()
+                        } finally {
+                            busy = false
                         }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        problem = failure.displayMessage()
-                    } finally {
-                        busy = false
                     }
                 }
+                if (!configuring && attempt == null && passkeys) {
+                    Action("使用 Passkey", enabled = !busy, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Shield) {
+                        signInWithPasskey(false)
+                    }
+                }
+                if (!configuring && passkeys && (attempt == null || attempt!!.getJSONArray("methods").stringValues().contains("passkey"))) {
+                    TextButton(onClick = { signInWithPasskey(true) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("在浏览器中使用 Passkey")
+                    }
+                }
+                if (busy && authJob?.isActive == true) TextButton(onClick = { authJob?.cancel() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("取消验证")
+                }
+                if (attempt != null && !configuring) TextButton(onClick = { attempt = null; code = ""; problem = null },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("返回登录") }
             }
-            if (!configuring && attempt == null && passkeys) Action("使用 Passkey", enabled = !busy) { signInWithPasskey(false) }
-            if (!configuring && passkeys && (attempt == null || attempt!!.getJSONArray("methods").stringValues().contains("passkey"))) {
-                Action("在浏览器中使用 Passkey", enabled = !busy) { signInWithPasskey(true) }
-            }
-            if (busy && authJob?.isActive == true) Action("取消验证") { authJob?.cancel() }
-            if (attempt != null) Action("返回登录", enabled = !busy) { attempt = null; code = ""; problem = null }
-            if (!configuring || model.address.isNotBlank()) {
-                Action(if (configuring) "返回" else "连接设置", enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    model.configuring = !configuring
+            if (model.address.isNotBlank() && attempt == null) {
+                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                    SelectionRow(if (configuring) "返回登录" else "连接设置", model.address, WorkspaceGlyph.Server, enabled = !busy) {
+                        model.configuring = !configuring
+                    }
                 }
             }
         }
     }
 }
 
-private enum class Preferences { Menu, Account, Connection, About }
+private enum class Preferences { Account, Connection, About }
 
 private enum class Tab(val label: String, val path: String, val glyph: WorkspaceGlyph) {
     OVERVIEW("工作台", "", WorkspaceGlyph.Grid),
@@ -304,11 +336,16 @@ private enum class Tab(val label: String, val path: String, val glyph: Workspace
     CATALOG("档案", "/products", WorkspaceGlyph.Catalog),
 }
 
+private enum class Catalog(val label: String, val path: String, val kind: String, val create: String) {
+    PRODUCTS("商品", "/products", "product", "新建商品"),
+    SUPPLIERS("供应商", "/suppliers", "supplier", "新建供应商"),
+    WAREHOUSES("仓库", "/warehouses", "warehouse", "新建仓库"),
+}
+
 internal data class Choice(val id: String, val label: String, val item: JSONObject)
 internal data class Editor(val kind: String, val original: JSONObject? = null, val batch: List<JSONObject> = emptyList())
 internal val types = mapOf("receipt" to "入库", "shipment" to "出库", "reversal" to "冲销")
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Workbench(model: WorkspaceModel, session: Session) {
     val scope = rememberCoroutineScope()
@@ -325,7 +362,8 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
     var preferences by remember { mutableStateOf<Preferences?>(null) }
     var logoutError by remember { mutableStateOf<String?>(null) }
     var signingOut by remember { mutableStateOf(false) }
-    var catalogs by remember { mutableStateOf("/products") }
+    var catalog by remember { mutableStateOf(Catalog.PRODUCTS) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
     var productDetails by remember { mutableStateOf<JSONObject?>(null) }
     val effectiveWarehouse = session.warehouseId.ifEmpty { filter?.id.orEmpty() }
     var settlement by remember { mutableStateOf<Choice?>(null) }
@@ -349,7 +387,12 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
         notice = ""
     }
     val page: @Composable ColumnScope.() -> Unit = {
-        Title(tab.label)
+        if (tab != Tab.CATALOG) {
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                SelectionRow("仓库范围", filter?.label ?: if (effectiveWarehouse.isBlank()) "全部仓库" else "指定仓库",
+                    WorkspaceGlyph.Stock, enabled = session.warehouseId.isBlank()) { selectWarehouse = true }
+            }
+        }
         if (notice.isNotEmpty()) {
             Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(11.dp)) {
                 Text(notice, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.fillMaxWidth().padding(10.dp))
@@ -359,7 +402,7 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             Tab.OVERVIEW -> {
                 if (session.canPost) PostingActions { editor = Editor(it) }
                 Overview(model.api, effectiveWarehouse, revision, expired)
-                Text("近期库存单据", fontWeight = FontWeight.Bold)
+                SectionTitle("近期库存单据")
                 Records(model.api, "/documents", effectiveWarehouse, revision, expired, compact = true) { detail = it.getString("id") }
             }
             Tab.INVENTORY, Tab.DOCUMENTS -> {
@@ -372,30 +415,49 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
                 }
             }
             Tab.CATALOG -> {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Action("商品档案", primary = catalogs == "/products") { catalogs = "/products" }
-                    Action("仓库档案", primary = catalogs == "/warehouses") { catalogs = "/warehouses" }
-                    Action("供应商", primary = catalogs == "/suppliers") { catalogs = "/suppliers" }
-                    if (session.isAdmin) {
-                        val kind = when (catalogs) { "/products" -> "product"; "/suppliers" -> "supplier"; else -> "warehouse" }
-                        Action(when (kind) { "product" -> "新建商品"; "supplier" -> "新增供应商"; else -> "新建仓库" }) {
-                            editor = Editor(kind)
-                        }
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    Catalog.entries.forEachIndexed { index, next ->
+                        SegmentedButton(
+                            selected = catalog == next, onClick = { catalog = next },
+                            shape = SegmentedButtonDefaults.itemShape(index, Catalog.entries.size),
+                            icon = {},
+                        ) { Text(next.label) }
                     }
                 }
-                Records(model.api, catalogs, if (catalogs == "/products") "" else effectiveWarehouse, revision, expired,
-                    editableSuppliers = session.isAdmin, settle = { row -> settlement = row.choice(); payments = true; tab = Tab.FINANCE }) { row ->
-                    if (session.isAdmin) {
-                        editor = Editor(when (catalogs) { "/products" -> "product"; "/suppliers" -> "supplier"; else -> "warehouse" }, row)
-                    } else if (catalogs == "/products") productDetails = row
+                if (session.isAdmin) {
+                    Action(catalog.create, primary = true, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Plus) {
+                        editor = Editor(catalog.kind)
+                    }
+                }
+                if (catalog != Catalog.PRODUCTS) {
+                    SelectionRow("仓库范围", filter?.label ?: if (effectiveWarehouse.isBlank()) "全部仓库" else "指定仓库", WorkspaceGlyph.Stock, enabled = session.warehouseId.isBlank()) {
+                        selectWarehouse = true
+                    }
+                }
+                key(catalog) {
+                    Records(model.api, catalog.path, if (catalog == Catalog.PRODUCTS) "" else effectiveWarehouse, revision, expired,
+                        editableSuppliers = session.isAdmin, settle = { row -> settlement = row.choice(); payments = true; tab = Tab.FINANCE }) { row ->
+                        if (session.isAdmin) editor = Editor(catalog.kind, row)
+                        else if (catalog == Catalog.PRODUCTS) productDetails = row
+                    }
                 }
             }
             Tab.FINANCE -> {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Action("财务概览", primary = !payments) { payments = false }
-                    Action("供应商结算", primary = payments) { payments = true }
-                    Action("制单 · 供应商入库汇总") { makingStatement = true }
-                    if (session.isAdmin) Action("登记供应商付款") { settlementScope = SettlementScope(settlement) }
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("财务概览", "供应商结算").forEachIndexed { index, label ->
+                        SegmentedButton(
+                            selected = payments == (index == 1), onClick = { payments = index == 1 },
+                            shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {},
+                        ) { Text(label) }
+                    }
+                }
+                if (payments && session.isAdmin) {
+                    Action("登记供应商付款", primary = true, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Plus) {
+                        settlementScope = SettlementScope(settlement)
+                    }
+                }
+                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                    SelectionRow("供应商入库汇总", "制单与打印", WorkspaceGlyph.Document) { makingStatement = true }
                 }
                 if (payments) key(settlement?.id) {
                     Records(model.api, "/documents", effectiveWarehouse, revision, expired, initialSupplier = settlement, finance = true) {
@@ -406,96 +468,118 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
         }
     }
     when (preferences) {
-        Preferences.Menu -> Popup("设置", close = { preferences = null }, locked = signingOut) {
-            Card {
-                Text(session.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(when (session.role) { "admin" -> "系统管理员"; "operator" -> "仓库作业员"; else -> "只读成员" },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Preferences.About -> AboutPopup(model.updates) { preferences = null }
+        Preferences.Account -> AccountPopup(model.api, { preferences = null }, { model.session = it }, expired)
+        Preferences.Connection -> ConnectionPopup(model, close = { preferences = null }, saved = { preferences = null })
+        null -> Unit
+    }
+    fun openSettings(destination: Preferences) {
+        if (drawer.isOpen) scope.launch { drawer.close(); preferences = destination }
+        else preferences = destination
+    }
+    val signOut: () -> Unit = {
+        scope.launch {
+            signingOut = true
+            logoutError = null
+            try {
+                model.api.logout()
+                model.signedOut()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                expired(error)
+                logoutError = error.displayMessage()
+            } finally {
+                signingOut = false
             }
-            SettingsRow("我的账户", "资料、密码和登录安全", WorkspaceGlyph.Profile, enabled = !signingOut) {
-                preferences = Preferences.Account
-            }
-            SettingsRow("连接设置", model.address, WorkspaceGlyph.Server, enabled = !signingOut) {
-                preferences = Preferences.Connection
-            }
-            SettingsRow("关于 SwiftERP", model.updates.available?.let { "发现新版本 ${it.version}" }
-                ?: "版本与更新日志", WorkspaceGlyph.Grid, enabled = !signingOut) {
-                preferences = Preferences.About
-            }
-            ErrorBanner(logoutError)
-            Action(if (signingOut) "正在退出…" else "退出登录", enabled = !signingOut) {
-                scope.launch {
-                    signingOut = true
-                    logoutError = null
-                    try {
-                        model.api.logout()
-                        model.signedOut()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        expired(error)
-                        logoutError = error.displayMessage()
-                    } finally {
-                        signingOut = false
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = maxWidth >= 720.dp
+        val menu: @Composable () -> Unit = {
+            WorkspaceMenu(session, model.address, model.updates.available?.version, tab, wide,
+                wide || drawer.isOpen, model.api, signingOut, logoutError, ::select, ::openSettings, signOut)
+        }
+        val workspace: @Composable () -> Unit = {
+            val backdrop = if (supportsGlassBackdrop()) rememberGraphicsLayer() else null
+            var origin by remember { mutableStateOf(Offset.Zero) }
+            var headerHeight by remember { mutableStateOf(70.dp) }
+            var tabsHeight by remember { mutableStateOf(74.dp) }
+            val density = LocalDensity.current
+            val scroll = key(tab) { rememberScrollState() }
+            val scrollLayer = if (backdrop != null) Modifier.drawWithContent {
+                backdrop.record { this@drawWithContent.drawContent() }
+                drawLayer(backdrop)
+            } else Modifier
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                .onGloballyPositioned { origin = it.positionInRoot() }) {
+                Box(Modifier.fillMaxSize().then(scrollLayer).background(MaterialTheme.colorScheme.background),
+                    contentAlignment = Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = 820.dp).fillMaxWidth().verticalScroll(scroll)
+                        .padding(start = 16.dp, end = 16.dp, top = headerHeight + 7.dp, bottom = if (wide) 16.dp else tabsHeight + 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp), content = page)
+                }
+                Box(Modifier.align(Alignment.TopCenter).widthIn(max = 820.dp).fillMaxWidth()
+                    .onSizeChanged { headerHeight = with(density) { it.height.toDp() } }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)) {
+                    Row(Modifier.fillMaxWidth().glass(backdrop) { origin }.heightIn(min = 56.dp)
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!wide) IconButton(onClick = { scope.launch { drawer.open() } },
+                            modifier = Modifier.semantics { contentDescription = "打开工作区菜单" }) {
+                            WorkspaceIcon(WorkspaceGlyph.Menu, MaterialTheme.colorScheme.onSurface)
+                        }
+                        if (model.updates.available != null) {
+                            IconButton(onClick = { preferences = Preferences.About },
+                                modifier = Modifier.semantics { contentDescription = "查看应用更新" }) {
+                                Box {
+                                    WorkspaceIcon(WorkspaceGlyph.Bell, MaterialTheme.colorScheme.primary)
+                                    Box(Modifier.align(Alignment.TopEnd).size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.error))
+                                }
+                            }
+                        }
+                        Column(Modifier.weight(1f).padding(start = if (wide) 8.dp else 0.dp)) {
+                            Text(tab.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold)
+                            Text(session.organization, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (!wide) {
+                    Box(Modifier.align(Alignment.BottomCenter).widthIn(max = 680.dp).fillMaxWidth()
+                        .onSizeChanged { tabsHeight = with(density) { it.height.toDp() } }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)) {
+                        FloatingTabs(tab, Modifier.fillMaxWidth().glass(backdrop) { origin }) { if (it != tab) select(it) }
                     }
                 }
             }
         }
-        Preferences.About -> AboutPopup(model.updates) { preferences = Preferences.Menu }
-        Preferences.Account -> AccountPopup(model.api, { preferences = Preferences.Menu }, { model.session = it }, expired)
-        Preferences.Connection -> ConnectionPopup(model, close = { preferences = Preferences.Menu }, saved = { preferences = null })
-        null -> Unit
-    }
-    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
-        val wide = maxWidth >= 720.dp
-        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (wide) {
-                Column(Modifier.padding(vertical = 8.dp).width(190.dp).fillMaxSize().glass().padding(9.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).selectableGroup(),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Tab.entries.forEach { next -> TabItem(next, next == tab, Modifier.fillMaxWidth(), wide = true) { select(next) } }
-                    }
-                    SettingsRow(session.name, "账户与设置", WorkspaceGlyph.Profile) { preferences = Preferences.Menu }
-                }
+        if (wide) {
+            Row(Modifier.fillMaxSize()) {
+                PermanentDrawerSheet(Modifier.width(236.dp), drawerContainerColor = MaterialTheme.colorScheme.surface) { menu() }
+                Box(Modifier.weight(1f)) { workspace() }
             }
-            Column(Modifier.weight(1f).fillMaxSize()) {
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp).glass().padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        Box(Modifier.weight(1f)) { BrandTitle(session.organization) }
-                        if (!wide) Action("账户与设置", icon = WorkspaceGlyph.Profile) { preferences = Preferences.Menu }
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Box(Modifier.weight(1f)) { BusinessClock(model.api, session.timezone) }
-                        Action(filter?.label ?: if (effectiveWarehouse.isBlank()) "全部仓库" else "指定仓库",
-                            modifier = Modifier.widthIn(max = 150.dp)) { selectWarehouse = true }
-                    }
-                }
-                val scroll = key(tab) { rememberScrollState() }
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = 4.dp, vertical = 8.dp)
-                    .appear(tab), verticalArrangement = Arrangement.spacedBy(12.dp), content = page)
-                if (!wide) {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 7.dp).glass().padding(4.dp).selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Tab.entries.forEach { next ->
-                            TabItem(next, next == tab, Modifier.weight(1f)) { select(next) }
-                        }
-                    }
-                }
-            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawer, gesturesEnabled = drawer.isOpen && !signingOut,
+                drawerContent = {
+                    ModalDrawerSheet(drawer, modifier = Modifier.widthIn(max = 320.dp),
+                        drawerContainerColor = MaterialTheme.colorScheme.surface) { menu() }
+                },
+                content = workspace,
+            )
         }
     }
 
     if (selectWarehouse) {
         Popup("当前仓库", close = { selectWarehouse = false }) {
-            ChoiceList(model.api, "/warehouses", session.warehouseId, expired) {
-                filter = it
+            if (session.warehouseId.isBlank()) SelectionRow("查看全部仓库", glyph = WorkspaceGlyph.Stock) {
+                filter = null
                 selectWarehouse = false
             }
-            if (session.warehouseId.isBlank()) Action("查看全部仓库") {
-                filter = null
+            ChoiceList(model.api, "/warehouses", session.warehouseId, expired) {
+                filter = it
                 selectWarehouse = false
             }
         }
@@ -534,20 +618,57 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
 }
 
 @Composable
-private fun SettingsRow(title: String, subtitle: String, glyph: WorkspaceGlyph, enabled: Boolean = true, select: () -> Unit) {
+private fun FloatingTabs(active: Tab, modifier: Modifier, select: (Tab) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(15.dp)
-    Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clip(shape)
-        .background(colors.surfaceVariant).clickable(enabled = enabled, role = Role.Button, onClick = select)
-        .padding(horizontal = 11.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        WorkspaceIcon(glyph, colors.primary)
-        Column(Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Row(modifier.padding(4.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Tab.entries.forEach { item ->
+            val selected = active == item
+            val foreground = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
+            Column(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(22.dp))
+                .background(if (selected) colors.primaryContainer else Color.Transparent)
+                .selectable(selected, role = Role.Tab) { select(item) }.padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                WorkspaceIcon(item.glyph, foreground)
+                Text(item.label, style = MaterialTheme.typography.labelSmall, color = foreground, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
         }
-        WorkspaceIcon(WorkspaceGlyph.Chevron, colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun WorkspaceMenu(
+    session: Session, address: String, version: String?, tab: Tab, wide: Boolean,
+    showClock: Boolean, api: SwiftApi, signingOut: Boolean, error: String?, select: (Tab) -> Unit,
+    open: (Preferences) -> Unit, signOut: () -> Unit,
+) {
+    val role = when (session.role) { "admin" -> "系统管理员"; "operator" -> "仓库作业员"; else -> "只读成员" }
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 14.dp)) {
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) { BrandTitle(session.organization) }
+            if (wide) {
+                Tab.entries.forEach { next ->
+                    NavigationDrawerItem(label = { Text(next.label) }, selected = next == tab, onClick = { if (next != tab) select(next) },
+                        icon = { WorkspaceIcon(next.glyph, MaterialTheme.colorScheme.primary) })
+                }
+                HorizontalDivider()
+            }
+            SelectionRow("连接设置", address, WorkspaceGlyph.Server, enabled = !signingOut) { open(Preferences.Connection) }
+            SelectionRow("关于 SwiftERP", version?.let { "发现新版本 $it" }, WorkspaceGlyph.Grid, enabled = !signingOut) { open(Preferences.About) }
+            ErrorBanner(error)
+            if (showClock) Card {
+                Text("服务器时间", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                BusinessClock(api, session.timezone)
+            }
+        }
+        HorizontalDivider()
+        SelectionRow("我的账户", session.name, WorkspaceGlyph.Profile, enabled = !signingOut) { open(Preferences.Account) }
+        if (role != session.name) {
+            Text(role, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onClick = signOut, enabled = !signingOut) {
+            Text(if (signingOut) "正在退出…" else "退出登录", color = MaterialTheme.colorScheme.error)
+        }
     }
 }
 
@@ -585,33 +706,10 @@ private fun ConnectionPopup(model: WorkspaceModel, close: () -> Unit, saved: () 
 }
 
 @Composable
-private fun TabItem(tab: Tab, selected: Boolean, modifier: Modifier, wide: Boolean = false, click: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(17.dp)
-    val foreground = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
-    val item = modifier.heightIn(min = 50.dp).clip(shape)
-        .background(if (selected) colors.primaryContainer else Color.Transparent)
-        .selectable(selected, role = Role.Tab, onClick = click)
-    if (wide) {
-        Row(item.padding(horizontal = 11.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            WorkspaceIcon(tab.glyph, foreground)
-            Text(tab.label, color = foreground, fontWeight = FontWeight.SemiBold)
-        }
-    } else {
-        Column(item.padding(horizontal = 1.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center) {
-            WorkspaceIcon(tab.glyph, foreground)
-            Text(tab.label, color = foreground, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-@Composable
 private fun PostingActions(open: (String) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Action("新建入库", primary = true, modifier = Modifier.weight(1f)) { open("receipt") }
-        Action("新建出库", modifier = Modifier.weight(1f)) { open("shipment") }
+        Action("新建入库", primary = true, modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Receive) { open("receipt") }
+        Action("新建出库", modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Ship) { open("shipment") }
     }
 }
 
@@ -676,6 +774,8 @@ private fun Records(
     var chooseSku by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var selecting by remember { mutableStateOf(false) }
+    var batchMode by remember(path, warehouse) { mutableStateOf(false) }
+    var stockDetail by remember(path, warehouse) { mutableStateOf<JSONObject?>(null) }
     var selectionProblem by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     fun startShipment(items: List<JSONObject>) {
@@ -687,7 +787,7 @@ private fun Records(
     }
     var chooseSupplier by remember { mutableStateOf(false) }
     var unpaid by remember(path, warehouse) { mutableStateOf(finance || initialSupplier != null) }
-    var filtersOpen by remember(path) { mutableStateOf(finance) }
+    var filtersOpen by remember(path) { mutableStateOf(false) }
     LaunchedEffect(path, warehouse, search, cursors, revision, reload, compact, from, to, type, supplier, sku, unpaid) {
         selected = emptySet()
         selectionProblem = null
@@ -705,45 +805,69 @@ private fun Records(
             problem = error.displayMessage()
         }
     }
-    if (!compact || records?.items.isNullOrEmpty()) Card {
-        if (!compact) Input("搜索", search, { search = it; cursors = listOf("") },
+    if (!compact) {
+        Input(when (path) {
+            "/inventory" -> "搜索商品、供应商或批次"
+            "/documents" -> "搜索单据"
+            "/products" -> "搜索商品、SKU 或条码"
+            "/suppliers" -> "搜索供应商"
+            else -> "搜索仓库"
+        }, search, { search = it; cursors = listOf("") },
             scanLimit = if (path == "/products" || path == "/inventory") 240 else null)
-        if (!compact && path in setOf("/documents", "/suppliers", "/inventory")) {
-            Action(if (filtersOpen) "收起筛选" else "筛选") { filtersOpen = !filtersOpen }
-        }
-        if (filtersOpen) {
-            if (path != "/inventory") Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DateField("开始", from) { from = it; cursors = listOf("") }
-                DateField("结束", to) { to = it; cursors = listOf("") }
+        if (path in setOf("/documents", "/suppliers", "/inventory")) {
+            val filtered = from.isNotEmpty() || to.isNotEmpty() || type.isNotEmpty() && !finance || supplier != null || sku != null || unpaid
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Action(if (filtersOpen) "收起筛选" else if (filtered) "筛选 · 已启用" else "筛选",
+                    modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Filter) { filtersOpen = !filtersOpen }
+                if (ship != null) Action(if (batchMode) "结束多选" else "批量出库", modifier = Modifier.weight(1f)) {
+                    batchMode = !batchMode
+                    selected = emptySet()
+                    selectionProblem = null
+                }
             }
-            if (path == "/inventory") {
-                Action(sku?.label ?: "全部商品") { chooseSku = true }
-                Action(supplier?.label ?: "全部供应商") { chooseSupplier = true }
+        }
+        if (finance && !filtersOpen && (supplier != null || unpaid)) {
+            Text(listOfNotNull(supplier?.label, "仅待付款".takeIf { unpaid }).joinToString(" · "),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+        if (filtersOpen) Card {
+            if (path != "/inventory") {
+                DateField("开始日期", from, asRow = true) { from = it; cursors = listOf("") }
+                DateField("结束日期", to, asRow = true) { to = it; cursors = listOf("") }
+            }
+            if (path == "/inventory") SelectionRow("商品", sku?.label ?: "全部商品") { chooseSku = true }
+            if (path == "/documents" || path == "/inventory") {
+                SelectionRow("供应商", supplier?.label ?: "全部供应商") { chooseSupplier = true }
             }
             if (path == "/documents") {
-                Action(supplier?.label ?: "全部供应商") { chooseSupplier = true }
-                if (!finance) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    (mapOf("" to "全部") + types).forEach { (value, label) ->
-                        Action(label, primary = type == value) { type = value; cursors = listOf("") }
-                    }
+                if (!finance) MenuField("单据类型", type, mapOf("" to "全部") + types) {
+                    type = it; cursors = listOf("")
                 }
                 GlassToggle("仅待付款", checked = unpaid) { unpaid = it; cursors = listOf("") }
             }
-            Action("清除筛选") { search = ""; from = ""; to = ""; type = if (finance) "receipt" else ""; supplier = null; sku = null; unpaid = false; cursors = listOf("") }
+            TextButton(onClick = {
+                search = ""; from = ""; to = ""; type = if (finance) "receipt" else ""
+                supplier = null; sku = null; unpaid = false; cursors = listOf("")
+            }) { Text("清除筛选") }
         }
-        if (problem != null) {
-            ErrorBanner(problem)
-            Action("重试") { reload++ }
-        } else if (records == null) Text("正在加载…")
-        else if (records?.items.isNullOrEmpty()) Text("暂无记录")
     }
-    if (ship != null) {
+    if (problem != null) {
+        ErrorBanner(problem)
+        Action("重试") { reload++ }
+    } else if (records == null) {
+        Text("正在加载…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    } else if (records?.items.isNullOrEmpty()) {
+        Card { Text(if (path == "/inventory") "暂无库存批次" else "暂无记录", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+    if (ship != null && batchMode) {
         ErrorBanner(selectionProblem)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Action("出库所选（${selected.size}）", primary = true, enabled = selected.isNotEmpty()) {
+        Card {
+            SectionTitle("批量出库")
+            Action("出库所选（${selected.size}）", primary = true, modifier = Modifier.fillMaxWidth(),
+                enabled = selected.isNotEmpty() && !selecting) {
                 startShipment(records?.items.orEmpty().filter { it.getString("id") in selected })
             }
-            Action("按筛选结果出库", enabled = !selecting && !records?.items.isNullOrEmpty()) {
+            TextButton(enabled = !selecting && !records?.items.isNullOrEmpty(), onClick = {
                 scope.launch {
                     selecting = true
                     try {
@@ -757,7 +881,7 @@ private fun Records(
                         selectionProblem = failure.displayMessage()
                     } finally { selecting = false }
                 }
-            }
+            }) { Text(if (selecting) "正在读取库存…" else "按筛选结果出库") }
         }
     }
     if (chooseSku) Popup("选择商品", { chooseSku = false }) {
@@ -766,7 +890,61 @@ private fun Records(
     if (chooseSupplier) Popup("选择供应商", { chooseSupplier = false }) {
         ChoiceList(api, "/suppliers", warehouse, expired) { supplier = it; cursors = listOf(""); chooseSupplier = false }
     }
-    records?.items?.forEach { row ->
+    if (path == "/inventory") {
+        val items = records?.items.orEmpty()
+        if (items.isNotEmpty()) Card {
+            items.forEachIndexed { index, row ->
+                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                val id = row.getString("id")
+                fun toggle() { selected = if (id in selected) selected - id else selected + id }
+                val interaction = if (batchMode) Modifier.selectable(id in selected, role = Role.Checkbox, onClick = ::toggle)
+                    else Modifier.clickable(role = Role.Button) { stockDetail = row }
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).then(interaction)
+                    .heightIn(min = 60.dp).padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (batchMode) Checkbox(checked = id in selected, onCheckedChange = null)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(row.catalogName(), fontWeight = FontWeight.SemiBold)
+                        Text(row.inventorySubtitle(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(listOf(row.optString("quantity"), row.optString("unit")).joinToString(" ").trim(),
+                            fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("可用", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (!batchMode) WorkspaceIcon(WorkspaceGlyph.Chevron, MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        stockDetail?.let { row ->
+            Popup(row.catalogName(), { stockDetail = null }, footer = {
+                if (ship != null) Action("出库", primary = true, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Ship) {
+                    stockDetail = null
+                    startShipment(listOf(row))
+                }
+            }) {
+                Card {
+                    Text("可用 ${row.optString("quantity")} ${row.optString("unit")}",
+                        style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    row.showPresent("code" to "SKU", "warehouse" to "仓库", "receiptNumber" to "入库批次", "supplier" to "供应商",
+                        "serial" to row.optString("serialLabel").ifBlank { "SN" })
+                    Text(if (row.optBoolean("priced")) "库存金额 ${row.optString("stockValue")} CNY" else "待补价格")
+                }
+                row.customFields().forEach { Text("${it.name} · ${it.displayValue}") }
+                SelectionRow("查看入库单", glyph = WorkspaceGlyph.Document) { stockDetail = null; open(row) }
+                if (ship != null && row.optString("serial").isNotEmpty()) {
+                    val related = items.filter {
+                        it.optString("skuId") == row.optString("skuId") && it.optString("warehouseId") == row.optString("warehouseId")
+                    }
+                    if (related.size > 1) TextButton(onClick = {
+                        selected = related.map { it.getString("id") }.toSet()
+                        batchMode = true
+                        stockDetail = null
+                    }) { Text("选中本页同商品（${related.size} 件）") }
+                }
+            }
+        }
+    } else records?.items?.forEach { row ->
         Card(if (path in setOf("/documents", "/products") || path in setOf("/suppliers", "/warehouses") && editableSuppliers)
             Modifier.clickable(role = Role.Button) { open(row) } else Modifier) {
             when (path) {
@@ -777,30 +955,6 @@ private fun Records(
                     Text("${row.optString("warehouse")}  ${row.optString("businessDate")}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     row.showPresent("supplier" to "供应商", "amount" to "金额（CNY）")
                     if (finance) row.showPresent("paid" to "已付", "outstanding" to "未付")
-                }
-                "/inventory" -> {
-                    Text(row.optString("name"), fontWeight = FontWeight.Bold)
-                    Text("${row.optString("code")} · ${row.optString("warehouse")}")
-                    Text("实存 ${row.optString("quantity")} ${row.optString("unit")}", color = MaterialTheme.colorScheme.onPrimaryContainer)
-                    row.showPresent("receiptNumber" to "入库批次", "supplier" to "供应商")
-                    row.showPresent("serial" to row.optString("serialLabel"))
-                    if (ship != null && row.optString("serial").isNotEmpty()) {
-                        val related = records?.items.orEmpty().filter {
-                            it.optString("skuId") == row.optString("skuId") && it.optString("warehouseId") == row.optString("warehouseId")
-                        }
-                        if (related.size > 1) Action("选同商品（${related.size}）") { selected = selected + related.map { it.getString("id") } }
-                    }
-                    Text(if (row.optBoolean("priced")) "库存金额 ${row.optString("stockValue")} CNY" else "待补价格")
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (ship != null) {
-                            val id = row.getString("id")
-                            GlassToggle("选择批次", checked = id in selected, modifier = Modifier.weight(1f)) {
-                                selected = if (it) selected + id else selected - id
-                            }
-                            Action("出库") { startShipment(listOf(row)) }
-                        }
-                        Action("查看入库单") { open(row) }
-                    }
                 }
                 "/suppliers" -> {
                     Text(row.optString("name"), fontWeight = FontWeight.Bold)
@@ -826,6 +980,10 @@ private fun Records(
     }
 }
 
+private fun JSONObject.inventorySubtitle() =
+    listOf(optString("warehouse"), optString("serial").ifEmpty { optString("receiptNumber") })
+        .filter(String::isNotBlank).joinToString(" · ")
+
 internal fun JSONObject.choice() = Choice(getString("id"), optString("name"), this)
 
 internal fun JSONObject.catalogName(): String =
@@ -838,24 +996,31 @@ internal fun Popup(
     back: Pair<String, () -> Unit>? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Dialog(onDismissRequest = {},
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
-        Surface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp).widthIn(max = width.dp).fillMaxWidth().imePadding().appear(Unit, dialog = true),
-            shape = RoundedCornerShape(26.dp), color = MaterialTheme.colorScheme.surface,
-            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (back != null) {
-                        IconButton(onClick = back.second, enabled = !locked, modifier = Modifier.semantics { contentDescription = back.first }) {
-                            Box(Modifier.rotate(180f)) { WorkspaceIcon(WorkspaceGlyph.Chevron, MaterialTheme.colorScheme.onSurface) }
+    // Each dialog step owns its window and scroll state. The caller keeps the draft.
+    key(title) {
+        Dialog(onDismissRequest = {},
+            properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
+            Surface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp).widthIn(max = width.dp).fillMaxWidth().imePadding().appear(Unit, dialog = true),
+                shape = RoundedCornerShape(26.dp), color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                    Row(Modifier.fillMaxWidth().glass().padding(horizontal = 9.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (back != null) {
+                            IconButton(onClick = back.second, enabled = !locked, modifier = Modifier.semantics { contentDescription = back.first }) {
+                                Box(Modifier.rotate(180f)) { WorkspaceIcon(WorkspaceGlyph.Chevron, MaterialTheme.colorScheme.onSurface) }
+                            }
                         }
+                        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = close, enabled = !locked) { Text("关闭") }
                     }
-                    Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Action("关闭", enabled = !locked, onClick = close)
+                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(11.dp), content = content)
+                    if (footer != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        footer(this)
+                    }
                 }
-                Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(11.dp), content = content)
-                footer?.invoke(this)
             }
         }
     }
@@ -1030,10 +1195,11 @@ internal fun JSONObject.showPresent(vararg fields: Pair<String, String>) {
 }
 
 @Composable
-internal fun DateField(label: String, value: String, enabled: Boolean = true, change: (String) -> Unit) {
+internal fun DateField(label: String, value: String, enabled: Boolean = true, asRow: Boolean = false, change: (String) -> Unit) {
     val selected = remember(value) { runCatching { LocalDate.parse(value) }.getOrNull() }
     var open by remember { mutableStateOf(false) }
-    Action(if (value.isEmpty()) label else "$label $value", enabled = enabled) { open = true }
+    if (asRow) SelectionRow(label, value.ifEmpty { "选择日期" }, WorkspaceGlyph.Calendar, enabled) { open = true }
+    else Action(if (value.isEmpty()) label else "$label $value", enabled = enabled) { open = true }
     if (open) {
         var month by remember { mutableStateOf(YearMonth.from(selected ?: LocalDate.now())) }
         Popup(label, close = { open = false }) {
@@ -1130,31 +1296,38 @@ private fun StatementPopup(api: SwiftApi, warehouse: String, initial: Choice?, e
     if (document != null) PrintPreview(document, paper, "修改范围", settle = pay?.let { callback ->
         { callback(SettlementScope(supplier, from, to)) }
     }) { preview = null }
-    else Popup(if (choosing) "选择供应商" else "制单 · 供应商入库汇总", { if (choosing) choosing = false else close() },
-        locked = busy, width = 530) {
+    else Popup(if (choosing) "选择供应商" else "供应商入库汇总", { if (choosing) choosing = false else close() },
+        locked = busy, width = 530, footer = if (choosing) null else {
+            {
+                Action(if (busy) "生成中…" else "生成预览", primary = true, modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy && supplier != null && from.isNotBlank() && to.isNotBlank()) {
+                    val chosen = supplier ?: return@Action
+                    scope.launch {
+                        busy = true
+                        error = null
+                        try {
+                            preview = api.receiptStatement(warehouse, chosen.id, from, to, paper)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            expired(failure)
+                            error = failure.displayMessage()
+                        } finally { busy = false }
+                    }
+                }
+            }
+        }) {
         ErrorBanner(error)
         if (choosing) ChoiceList(api, "/suppliers", warehouse, expired) { supplier = it; choosing = false }
         else {
-            Action(supplier?.label ?: "选择供应商", enabled = !busy) { choosing = true }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DateField("开始日期", from, !busy) { from = it }
-                DateField("结束日期", to, !busy) { to = it }
+            Card {
+                SectionTitle("制单范围")
+                SelectionRow("供应商", supplier?.label ?: "选择供应商", WorkspaceGlyph.Profile, !busy) { choosing = true }
+                DateField("开始日期", from, !busy, asRow = true) { from = it }
+                DateField("结束日期", to, !busy, asRow = true) { to = it }
             }
-            MenuField("纸张", paper, mapOf("continuous" to "241 × 93 mm 连续纸", "a4" to "A4"), !busy) { paper = it }
-            Action(if (busy) "生成中…" else "生成预览", primary = true, enabled = !busy && supplier != null && from.isNotBlank() && to.isNotBlank()) {
-                val chosen = supplier ?: return@Action
-                scope.launch {
-                    busy = true
-                    error = null
-                    try {
-                        preview = api.receiptStatement(warehouse, chosen.id, from, to, paper)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        expired(failure)
-                        error = failure.displayMessage()
-                    } finally { busy = false }
-                }
+            Card {
+                MenuField("纸张", paper, mapOf("continuous" to "241 × 93 mm 连续纸", "a4" to "A4"), !busy) { paper = it }
             }
         }
     }
@@ -1196,6 +1369,7 @@ private fun PrintPreview(document: JSONObject, paper: String, closeLabel: String
 
 @Composable
 private fun FinanceView(api: SwiftApi, warehouse: String, revision: Int, expired: (Throwable) -> Unit) {
+    var selectingPeriod by remember { mutableStateOf(false) }
     var from by remember { mutableStateOf("") }
     var to by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("" to "") }
@@ -1214,36 +1388,84 @@ private fun FinanceView(api: SwiftApi, warehouse: String, revision: Int, expired
             error = failure.displayMessage()
         }
     }
-    val amounts = arrayOf("receipts" to "入库金额", "shipments" to "出库金额", "shipmentCost" to "已计价出库成本",
-        "grossProfit" to "销售毛利", "payments" to "供应商净付款")
-    Card {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            DateField("开始", from) { from = it }
-            DateField("结束", to) { to = it }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Action("查询") { filter = from to to; reload++ }
-            Action("今天") { from = ""; to = ""; filter = "" to ""; reload++ }
-        }
-        ErrorBanner(error)
-        if (report == null && error == null) Text("正在加载…")
-        report?.let {
-            Text("${it.optString("from")} 至 ${it.optString("to")} · CNY", fontWeight = FontWeight.Bold)
-            Text("组织时区 ${it.optString("timezone")}")
-            it.showPresent("stockValue" to "当前已计价库存", "outstanding" to "当前供应商欠款", "unpricedBalances" to "未计价库存项")
-            val totals = it.getJSONObject("totals")
-            totals.showPresent(*amounts, "unpricedReceipts" to "未定价入库笔数", "incompleteShipments" to "金额或成本不全的出库笔数")
-            if (totals.optString("grossProfit").isEmpty()) Text("销售毛利 · 成本或售价缺失")
+    val period = report?.let {
+        val first = it.optString("from")
+        val last = it.optString("to")
+        val dates = if (first == last) first else "$first 至 $last"
+        "$dates · ${it.optString("currency", "CNY")}"
+    } ?: listOf(filter.first, filter.second).filter(String::isNotBlank).distinct().joinToString(" 至 ").ifEmpty { "今天" }
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+        SelectionRow("统计期间", period, WorkspaceGlyph.Calendar) {
+            from = filter.first
+            to = filter.second
+            selectingPeriod = true
         }
     }
-    val days = report?.optJSONArray("days")?.elements().orEmpty()
-    if (days.size > 1) days.forEach { day ->
+    if (selectingPeriod) {
+        Popup("统计期间", close = { selectingPeriod = false }, footer = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Action("今天", modifier = Modifier.weight(1f)) {
+                    filter = "" to ""; reload++; selectingPeriod = false
+                }
+                Action("查询", primary = true, modifier = Modifier.weight(1f)) {
+                    filter = from to to; reload++; selectingPeriod = false
+                }
+            }
+        }) {
+            DateField("开始日期", from, asRow = true) { from = it }
+            DateField("结束日期", to, asRow = true) { to = it }
+        }
+    }
+    ErrorBanner(error)
+    if (error != null) Action("重试") { reload++ }
+    if (report == null && error == null) Text("正在加载…")
+    report?.let { result ->
         Card {
-            Text(day.optString("date"), fontWeight = FontWeight.Bold)
-            day.showPresent(*amounts)
-            if (day.optString("grossProfit").isEmpty()) Text("销售毛利 · 成本或售价缺失")
+            SectionTitle("当前余额")
+            FinanceValue("已计价库存", result.optString("stockValue"), emphasized = true)
+            FinanceValue("供应商欠款", result.optString("outstanding"), emphasized = true)
+            FinanceValue("未计价库存项", result.optString("unpricedBalances"))
+        }
+        Card {
+            SectionTitle("期间汇总")
+            Text("组织时区 ${result.optString("timezone")}", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FinancialValues(result.getJSONObject("totals"))
+        }
+        val days = result.objects("days")
+        if (days.size > 1) {
+            SectionTitle("每日明细")
+            days.forEach { day ->
+                Card {
+                    SectionTitle(day.optString("date"))
+                    FinancialValues(day)
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun FinanceValue(label: String, value: String, emphasized: Boolean = false) {
+    if (value.isEmpty()) return
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+        Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, fontFamily = FontFamily.Monospace,
+            fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium,
+            color = if (emphasized) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun FinancialValues(day: JSONObject) {
+    FinanceValue("入库金额", day.optString("receipts"))
+    FinanceValue("出库金额", day.optString("shipments"))
+    FinanceValue("已计价出库成本", day.optString("shipmentCost"))
+    FinanceValue("供应商净付款", day.optString("payments"))
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    FinanceValue("销售毛利", day.optString("grossProfit").ifEmpty { "成本或售价缺失" }, emphasized = true)
+    FinanceValue("未定价入库笔数", day.optString("unpricedReceipts"))
+    FinanceValue("金额或成本不全的出库笔数", day.optString("incompleteShipments"))
 }
 
 @Composable

@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
-internal enum class WorkspaceGlyph { Grid, Stock, Document, Catalog, Profile, Chart, Scan, Server, Chevron, Shield }
+internal enum class WorkspaceGlyph { Grid, Stock, Document, Catalog, Profile, Chart, Scan, Server, Chevron, Shield, Menu, Plus, Calendar, Receive, Ship, Filter, Close, Flashlight, Bell }
 
 @Composable
 internal fun WorkspaceIcon(glyph: WorkspaceGlyph, color: Color) {
@@ -26,6 +26,44 @@ internal fun WorkspaceIcon(glyph: WorkspaceGlyph, color: Color) {
             drawRoundRect(color, point(x, y), Size(w * unit, h * unit), CornerRadius(2f * unit), style = Stroke(stroke))
 
         when (glyph) {
+            WorkspaceGlyph.Bell -> {
+                drawArc(color, startAngle = 205f, sweepAngle = 130f, useCenter = false,
+                    topLeft = point(5, 5), size = Size(14 * unit, 14 * unit), style = Stroke(stroke))
+                line(5, 14, 5, 17); line(5, 17, 19, 17); line(19, 17, 19, 14)
+                line(9, 20, 15, 20)
+            }
+            WorkspaceGlyph.Close -> {
+                line(6, 6, 18, 18); line(18, 6, 6, 18)
+            }
+            WorkspaceGlyph.Flashlight -> {
+                line(7, 4, 17, 4)
+                line(7, 4, 7, 8); line(17, 4, 17, 8)
+                line(7, 8, 10, 11); line(17, 8, 14, 11)
+                line(10, 11, 10, 20); line(14, 11, 14, 20)
+                line(10, 20, 14, 20); line(7, 8, 17, 8)
+            }
+            WorkspaceGlyph.Menu -> {
+                line(4, 6, 20, 6); line(4, 12, 20, 12); line(4, 18, 20, 18)
+            }
+            WorkspaceGlyph.Plus -> {
+                line(5, 12, 19, 12); line(12, 5, 12, 19)
+            }
+            WorkspaceGlyph.Calendar -> {
+                frame(4, 5, 16, 16)
+                line(8, 3, 8, 7); line(16, 3, 16, 7); line(4, 10, 20, 10)
+            }
+            WorkspaceGlyph.Receive, WorkspaceGlyph.Ship -> {
+                line(4, 13, 4, 20); line(4, 20, 20, 20); line(20, 20, 20, 13)
+                line(12, 4, 12, 15)
+                if (glyph == WorkspaceGlyph.Receive) {
+                    line(8, 11, 12, 15); line(12, 15, 16, 11)
+                } else {
+                    line(8, 8, 12, 4); line(12, 4, 16, 8)
+                }
+            }
+            WorkspaceGlyph.Filter -> {
+                line(4, 6, 20, 6); line(7, 12, 17, 12); line(10, 18, 14, 18)
+            }
             WorkspaceGlyph.Scan -> {
                 line(3, 9, 3, 3); line(3, 3, 9, 3)
                 line(15, 3, 21, 3); line(21, 3, 21, 9)

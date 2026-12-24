@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Building2, ChartNoAxesCombined, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Ellipsis, FileText, LayoutGrid, LogOut, Package, Plus, Printer, RefreshCw, Server, ShieldCheck, Truck, UserRound, Users, Warehouse } from 'lucide-react'
+import { ArrowDownLeft, ArrowRight, ArrowUpRight, Bell, Box, Building2, ChartNoAxesCombined, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Ellipsis, FileText, LayoutGrid, LogOut, Package, Plus, Printer, RefreshCw, Server, ShieldCheck, Truck, UserRound, Users, Warehouse } from 'lucide-react'
 import { api, configuredAddress, connect, desktop, listPath, newRequestKey, printDocument } from './api'
 import { Button, Dialog, Empty, Field, Loading, Notice, Picker, SearchBox, Status, Toggle, formatTime, roleNames, typeNames } from './ui'
 import { DesktopUpdate, useDesktopUpdate } from './updates'
@@ -357,6 +357,8 @@ function Workspace({ session, address, signedOut, openSettings, closeSettings, s
         <AccountMenu {...accountActions} compact />
         <div className="header-actions">
           <time className="workbench-clock" dateTime={clock?.toISOString()}>{year ? `${year}年${month}月${day}日 ${hour}:${minute}:${second}` : '同步服务器时间…'}</time>
+          {desktop && <Button icon={Bell} tone="icon" className={desktopUpdate.result?.version ? 'update-alert' : ''}
+            onClick={() => navigate('desktopUpdate')} aria-label={desktopUpdate.result?.version ? `发现桌面更新 ${desktopUpdate.result.version}` : '应用更新'} />}
           {active !== 'server' && <Button icon={RefreshCw} tone="icon" onClick={update} aria-label="刷新" />}
           {businessPage && <Button icon={Warehouse} onClick={() => setScope(true)}>{session.user.warehouseId ? '指定仓库' : warehouse.label}</Button>}
         </div>
@@ -434,7 +436,7 @@ const descriptions = {
   warehouses: '查看并管理组织的仓库。',
   users: '管理成员的角色、仓库范围及账号状态。',
   audit: '查询账号、档案与库存操作的审计记录。',
-  server: '管理访问地址、监听端口及存储路径。',
+  server: '管理网络与存储，查看版本和服务端更新。',
 }
 
 const createLabels = { suppliers: '新增供应商', products: '新建商品', warehouses: '新建仓库', users: '新增成员' }

@@ -36,16 +36,17 @@ enum StockAction: String, Identifiable {
         case .reversal: "冲销库存单据"
         case .product: "新建商品"
         case .warehouse: "新建仓库"
-        case .supplier: "新增供应商"
+        case .supplier: "新建供应商"
         }
     }
 }
 
 private enum Overlay: Identifiable {
-    case preferences, warehouse, detail(String), statement, settlement(StockRecord?, String, String), edit(StockAction, StockRecord?), product(StockRecord), ship([StockRecord])
+    case preferences, about, warehouse, detail(String), statement, settlement(StockRecord?, String, String), edit(StockAction, StockRecord?), product(StockRecord), ship([StockRecord])
     var id: String {
         switch self {
         case .preferences: "preferences"
+        case .about: "about"
         case .warehouse: "warehouse"
         case .statement: "receipt-statement"
         case .settlement: "supplier-settlement"
@@ -78,33 +79,12 @@ struct Workbench: View {
     @State private var noticeSection: Section?
     @State private var settlement: StockRecord?
     @State private var payments = false
-    @State private var serverAnchor: Date?
-    @State private var uptimeAtSync: TimeInterval = 0
-
-    private var timeFormat: DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(identifier: session.timezone) ?? .gmt
-        formatter.dateFormat = "yyyy年MM月dd日 HH:mm:ss"
-        return formatter
-    }
+    @Environment(AppUpdates.self) private var updates
 
     private var warehouseID: String { session.user.warehouseId.isEmpty ? warehouse?.id ?? "" : session.user.warehouseId }
 
     var body: some View {
-        TabView(selection: $section) {
-            ForEach(Section.allCases) { tab in
-                Tab(tab.title, systemImage: tab.icon, value: tab) {
-                    NavigationStack {
-                        workspacePage(tab) { pageContent(tab) }
-                            .navigationTitle(tab.title)
-                            .toolbar { warehouseToolbar }
-                    }
-                }
-            }
-        }
-        .tabViewStyle(.sidebarAdaptable)
+        navigation
         .onChange(of: section) { _, next in
             if noticeSection != next { notice = nil }
         }
@@ -112,25 +92,18 @@ struct Workbench: View {
             guard !session.user.warehouseId.isEmpty else { return }
             warehouse = try? await api.list("/warehouses", warehouse: session.user.warehouseId).items.first
         }
-        .task {
-            while !Task.isCancelled {
-                if let clock = try? await api.clock(), let date = ISO8601DateFormatter().date(from: clock.serverTime) {
-                    uptimeAtSync = ProcessInfo.processInfo.systemUptime
-                    serverAnchor = date
-                }
-                try? await Task.sleep(for: .seconds(60))
-            }
-        }
         .sheet(item: $overlay) { selection in
             switch selection {
             case .preferences:
                 WorkspaceSettings(api: api, session: session, close: { overlay = nil })
+            case .about:
+                AboutApp(close: { overlay = nil })
             case .warehouse:
                 SwiftSheet(title: "当前仓库", close: { overlay = nil }) {
-                    ChoiceList(api: api, path: "/warehouses", warehouse: session.user.warehouseId) { warehouse = $0; overlay = nil }
                     if session.user.warehouseId.isEmpty {
-                        Button("查看全部仓库") { warehouse = nil; overlay = nil }.buttonStyle(SwiftAction())
+                        WorkspaceRow(title: "查看全部仓库", icon: "building.2") { warehouse = nil; overlay = nil }
                     }
+                    ChoiceList(api: api, path: "/warehouses", warehouse: session.user.warehouseId) { warehouse = $0; overlay = nil }
                 }
             case .product(let record):
                 SwiftSheet(title: record.name ?? "商品档案", close: { overlay = nil }) {
@@ -172,35 +145,71 @@ struct Workbench: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var warehouseToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button {
-                overlay = .warehouse
-            } label: {
-                Label(warehouse?.name ?? (warehouseID.isEmpty ? "全部仓库" : "指定仓库"),
-                    systemImage: "building.2")
-            }
-            Button { overlay = .preferences } label: {
-                Image(systemName: "person.crop.circle")
-            }
-            .accessibilityLabel("账户与设置")
+    @ViewBuilder
+    private var navigation: some View {
+        if #available(iOS 26.0, *) {
+            nativeTabs.tabBarMinimizeBehavior(.never)
+        } else {
+            nativeTabs
         }
+    }
+
+    private var nativeTabs: some View {
+        TabView(selection: $section) {
+            ForEach(Section.allCases) { tab in
+                Tab(tab.title, systemImage: tab.icon, value: tab) { workspace(tab) }
+            }
+        }
+        .tabViewStyle(.sidebarAdaptable)
+    }
+
+    private func workspace(_ tab: Section) -> some View {
+        NavigationStack {
+            workspacePage(tab) { pageContent(tab) }
+                .id(tab)
+                .toolbar(.hidden, for: .navigationBar)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Button { overlay = .preferences } label: {
+                            Image(systemName: "line.3.horizontal").font(.body.weight(.semibold))
+                                .frame(width: 44, height: 44).contentShape(.rect)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("打开工作区菜单")
+                        if updates.available != nil {
+                            Button { overlay = .about } label: {
+                                Image(systemName: "bell.badge")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("查看应用更新")
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tab.title).font(.headline).accessibilityAddTraits(.isHeader)
+                            Text(session.organizationName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .frame(maxWidth: 760)
+                    .modifier(GlassBar())
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                }
+        }
+    }
+
+    private var warehouseScope: some View {
+        WorkspaceRow(title: "仓库范围", value: warehouse?.name ?? (warehouseID.isEmpty ? "全部仓库" : "指定仓库"),
+            icon: "building.2", action: session.user.warehouseId.isEmpty ? { overlay = .warehouse } : nil)
+            .padding(.horizontal, 8)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func workspacePage<Content: View>(_ tab: Section, @ViewBuilder content: () -> Content) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(session.organizationName).font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        let current = serverAnchor?.addingTimeInterval(ProcessInfo.processInfo.systemUptime - uptimeAtSync)
-                        Text(current.map { timeFormat.string(from: $0) } ?? "同步服务器时间…")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if tab != .catalog { warehouseScope }
                 if let notice, tab == section {
                     Label(notice, systemImage: "checkmark.circle.fill").foregroundStyle(Palette.accent)
                 }
@@ -220,7 +229,7 @@ struct Workbench: View {
         case .overview:
             if session.canPost { actions }
             Overview(api: api, warehouse: warehouseID, revision: revision)
-            Text("近期单据").font(.headline).accessibilityAddTraits(.isHeader)
+            SectionHeading("近期单据")
             RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, searchEnabled: false, open: { open($0.id) })
         case .inventory:
             RecordList(api: api, path: "/inventory", warehouse: warehouseID, revision: revision,
@@ -230,27 +239,33 @@ struct Workbench: View {
             RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, open: { open($0.id) })
         case .catalog:
             Picker("档案类别", selection: $catalog) {
-                Text("商品档案").tag("/products")
-                Text("仓库档案").tag("/warehouses")
+                Text("商品").tag("/products")
                 Text("供应商").tag("/suppliers")
+                Text("仓库").tag("/warehouses")
             }
             .pickerStyle(.segmented)
             if session.administrator {
-                Button(catalogAction.title) {
-                    overlay = .edit(catalogAction, nil)
+                Button { overlay = .edit(catalogAction, nil) } label: {
+                    Label(catalogAction.title, systemImage: "plus").frame(maxWidth: .infinity)
                 }.buttonStyle(SwiftAction(primary: true))
             }
+            if catalog != "/products" { warehouseScope }
             RecordList(api: api, path: catalog, warehouse: catalog == "/products" ? "" : warehouseID, revision: revision,
                 settle: { settlement = $0; payments = true; section = .finance }, open: catalogOpen)
+                .id(catalog)
         case .finance:
             Picker("财务页面", selection: $payments) {
                 Text("财务概览").tag(false)
                 Text("供应商结算").tag(true)
             }.pickerStyle(.segmented)
-            Button("制单 · 供应商入库汇总") { overlay = .statement }.buttonStyle(SwiftAction())
-            if session.administrator {
-                Button("登记供应商付款") { overlay = .settlement(settlement, "", "") }.buttonStyle(SwiftAction())
+            if payments && session.administrator {
+                Button { overlay = .settlement(settlement, "", "") } label: {
+                    Label("登记供应商付款", systemImage: "plus").frame(maxWidth: .infinity)
+                }.buttonStyle(SwiftAction(primary: true))
             }
+            WorkspaceRow(title: "供应商入库汇总", value: "制单与打印", icon: "doc.text") { overlay = .statement }
+                .padding(.horizontal, 8)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
             if payments {
                 RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, finance: true,
                     initialSupplier: settlement, open: { open($0.id) }).id(settlement?.id ?? "")
@@ -273,10 +288,20 @@ struct Workbench: View {
     }
 
     private var actions: some View {
-        HStack {
-            Button("新建入库") { overlay = .edit(.receipt, nil) }.buttonStyle(SwiftAction(primary: true))
-            Button("新建出库") { overlay = .edit(.shipment, nil) }.buttonStyle(SwiftAction())
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { postingActions }
+            VStack(spacing: 8) { postingActions }
         }
+    }
+
+    @ViewBuilder
+    private var postingActions: some View {
+        Button { overlay = .edit(.receipt, nil) } label: {
+            Label("新建入库", systemImage: "tray.and.arrow.down").fixedSize().frame(maxWidth: .infinity)
+        }.buttonStyle(SwiftAction(primary: true))
+        Button { overlay = .edit(.shipment, nil) } label: {
+            Label("新建出库", systemImage: "tray.and.arrow.up").fixedSize().frame(maxWidth: .infinity)
+        }.buttonStyle(SwiftAction())
     }
 
     private func open(_ id: String) { overlay = .detail(id) }
@@ -331,6 +356,9 @@ private struct Overview: View {
 }
 
 struct RecordList: View {
+    private enum StockDestination {
+        case document(StockRecord), shipment(StockRecord)
+    }
     let api: SwiftAPI
     let path: String
     let warehouse: String
@@ -358,63 +386,53 @@ struct RecordList: View {
     @State private var selectionError: String?
     @State private var selecting = false
     @State private var showFilters = false
+    @State private var batchMode = false
+    @State private var stockDetail: StockRecord?
+    @State private var stockDestination: StockDestination?
+    @State private var initializedFilters = false
 
     private var filterKey: String { [from, to, type, supplier?.id ?? "", sku?.id ?? "", String(outstanding)].joined(separator: "|") }
 
     var body: some View {
-        if searchEnabled {
-            SwiftField(label: "搜索", value: Binding(get: { query }, set: { query = $0; cursors = [""] }),
-                scanLimit: path == "/products" || path == "/inventory" ? 240 : nil)
-            if path == "/documents" || path == "/suppliers" || path == "/inventory" {
-                DisclosureGroup("筛选", isExpanded: $showFilters) {
-                    if path != "/inventory" {
-                        DateInput(label: "开始日期", value: $from)
-                        DateInput(label: "结束日期", value: $to)
+        VStack(alignment: .leading, spacing: 12) {
+            if searchEnabled {
+                SwiftField(label: searchLabel, value: Binding(get: { query }, set: { query = $0; cursors = [""] }),
+                    scanLimit: path == "/products" || path == "/inventory" ? 240 : nil)
+                if path == "/documents" || path == "/suppliers" || path == "/inventory" {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { listActions }
+                        VStack(alignment: .leading, spacing: 8) { listActions }
                     }
-                    if path == "/inventory" {
-                        Button(sku?.nameAndCode ?? "全部商品") { selectingSku = true }.buttonStyle(SwiftAction())
-                        Button(supplier?.nameAndCode ?? "全部供应商") { selectingSupplier = true }.buttonStyle(SwiftAction())
-                    }
-                    if path == "/documents" {
-                        if !finance {
-                            Picker("单据类型", selection: $type) {
-                                Text("全部").tag("")
-                                Text("入库").tag("receipt")
-                                Text("出库").tag("shipment")
-                                Text("冲销").tag("reversal")
-                            }
-                        }
-                        Button(supplier?.nameAndCode ?? "全部供应商") { selectingSupplier = true }.buttonStyle(SwiftAction())
-                        Toggle("仅待付款", isOn: $outstanding)
-                    }
-                    Button("清除筛选") {
-                        query = ""; from = ""; to = ""; type = ""; supplier = nil; sku = nil; outstanding = false; cursors = [""]
-                    }.buttonStyle(SwiftAction())
+                }
+                if showFilters { filters }
+                if finance && !showFilters && (supplier != nil || outstanding) {
+                    Text([supplier?.name, outstanding ? "仅待付款" : nil].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-        }
-        if ship != nil {
-            ErrorMessage(message: selectionError)
-            HStack {
-                Button("出库所选（\(selected.count)）") { startShipment(page?.items.filter { selected.contains($0.id) } ?? []) }
-                    .buttonStyle(SwiftAction(primary: true)).disabled(selected.isEmpty)
-                Button("按筛选结果出库") { Task { await shipFiltered() } }
-                    .buttonStyle(SwiftAction()).disabled(selecting || page?.items.isEmpty != false)
-            }
-        }
-        Group {
+            if ship != nil && batchMode { bulkActions }
             if let error {
                 ErrorMessage(message: error)
                 Button("重试") { retry += 1 }.buttonStyle(SwiftAction())
             } else if let page {
-                if page.items.isEmpty { SwiftCard { Text("暂无记录").foregroundStyle(.secondary) } }
-                ForEach(searchEnabled ? page.items : Array(page.items.prefix(6))) { item in
-                    if path == "/inventory" || path == "/suppliers" {
-                        row(item)
-                    } else if let open {
-                        Button { open(item) } label: { row(item) }.buttonStyle(.plain)
-                    } else {
-                        row(item)
+                if page.items.isEmpty {
+                    SwiftCard { Text(path == "/inventory" ? "暂无库存批次" : "暂无记录").foregroundStyle(.secondary) }
+                } else if path == "/inventory" {
+                    SwiftCard {
+                        ForEach(page.items) { item in
+                            if item.id != page.items.first?.id { Divider() }
+                            inventoryRow(item)
+                        }
+                    }
+                } else {
+                    ForEach(searchEnabled ? page.items : Array(page.items.prefix(6))) { item in
+                        if path == "/suppliers" {
+                            row(item)
+                        } else if let open {
+                            Button { open(item) } label: { row(item) }.buttonStyle(.plain)
+                        } else {
+                            row(item)
+                        }
                     }
                 }
                 if searchEnabled && (cursors.count > 1 || page.nextCursor != nil) {
@@ -428,13 +446,7 @@ struct RecordList: View {
                 ProgressView("正在加载")
             }
         }
-        .onAppear {
-            if let initialSupplier { supplier = initialSupplier }
-            if finance || initialSupplier != nil { outstanding = true; showFilters = true }
-        }
-        .onChange(of: path) { _, _ in query = ""; from = ""; to = ""; cursors = [""] }
-        .onChange(of: filterKey) { _, _ in cursors = [""] }
-        .onChange(of: warehouse) { _, _ in cursors = [""] }
+        .sheet(item: $stockDetail, onDismiss: openStockDestination) { stockDetails($0) }
         .sheet(isPresented: $selectingSupplier) {
             SwiftSheet(title: "选择供应商", close: { selectingSupplier = false }) {
                 ChoiceList(api: api, path: "/suppliers", warehouse: warehouse) { supplier = $0; selectingSupplier = false }
@@ -444,6 +456,14 @@ struct RecordList: View {
             SwiftSheet(title: "选择商品", close: { selectingSku = false }) {
                 ChoiceList(api: api, path: "/products", warehouse: "") { sku = $0; selectingSku = false }
             }
+        }
+        .onChange(of: filterKey) { _, _ in cursors = [""] }
+        .onChange(of: warehouse) { _, _ in cursors = [""] }
+        .onAppear {
+            guard !initializedFilters else { return }
+            supplier = initialSupplier
+            outstanding = finance || initialSupplier != nil
+            initializedFilters = true
         }
         .task(id: "\(path)|\(warehouse)|\(query)|\(cursors.last ?? "")|\(revision)|\(retry)|\(filterKey)") {
             selected = []
@@ -456,6 +476,142 @@ struct RecordList: View {
                     filters: ["from": from, "to": to, "type": finance ? "receipt" : type, "supplierId": supplier?.id ?? "", "skuId": sku?.id ?? "", "withSupplier": finance ? "true" : "", "outstanding": outstanding ? "true" : ""])
             } catch is CancellationError {}
             catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private var searchLabel: String {
+        switch path {
+        case "/inventory": "搜索商品、供应商或批次"
+        case "/documents": "搜索单据"
+        case "/products": "搜索商品、SKU 或条码"
+        case "/suppliers": "搜索供应商"
+        default: "搜索仓库"
+        }
+    }
+
+    @ViewBuilder
+    private var listActions: some View {
+        let filtered = !from.isEmpty || !to.isEmpty || !type.isEmpty || supplier != nil || sku != nil || outstanding
+        Button { showFilters.toggle() } label: {
+            Label(showFilters ? "收起筛选" : filtered ? "筛选 · 已启用" : "筛选", systemImage: "line.3.horizontal.decrease")
+                .fixedSize().frame(maxWidth: .infinity)
+        }.buttonStyle(SwiftAction())
+        if ship != nil {
+            Button { batchMode.toggle(); selected = []; selectionError = nil } label: {
+                Text(batchMode ? "结束多选" : "批量出库").fixedSize().frame(maxWidth: .infinity)
+            }.buttonStyle(SwiftAction())
+        }
+    }
+
+    private var filters: some View {
+        SwiftCard {
+            if path != "/inventory" {
+                DateInput(label: "开始日期", value: $from)
+                DateInput(label: "结束日期", value: $to)
+            }
+            if path == "/inventory" {
+                WorkspaceRow(title: "商品", value: sku?.nameAndCode ?? "全部商品") { selectingSku = true }
+            }
+            if path == "/documents" || path == "/inventory" {
+                WorkspaceRow(title: "供应商", value: supplier?.nameAndCode ?? "全部供应商") { selectingSupplier = true }
+            }
+            if path == "/documents" {
+                if !finance {
+                    Picker("单据类型", selection: $type) {
+                        Text("全部").tag("")
+                        Text("入库").tag("receipt")
+                        Text("出库").tag("shipment")
+                        Text("冲销").tag("reversal")
+                    }
+                }
+                Toggle("仅待付款", isOn: $outstanding)
+            }
+            Button("清除筛选") {
+                query = ""; from = ""; to = ""; type = ""; supplier = nil; sku = nil; outstanding = false; cursors = [""]
+            }.frame(minHeight: 44)
+        }
+    }
+
+    private var bulkActions: some View {
+        SwiftCard {
+            SectionHeading("批量出库")
+            ErrorMessage(message: selectionError)
+            Button {
+                startShipment(page?.items.filter { selected.contains($0.id) } ?? [])
+            } label: {
+                Text("出库所选（\(selected.count)）").frame(maxWidth: .infinity)
+            }.buttonStyle(SwiftAction(primary: true)).disabled(selected.isEmpty || selecting)
+            Button(selecting ? "正在读取库存…" : "按筛选结果出库") { Task { await shipFiltered() } }
+                .frame(minHeight: 44).disabled(selecting || page?.items.isEmpty != false)
+        }
+    }
+
+    private func inventoryRow(_ item: StockRecord) -> some View {
+        let checked = selected.contains(item.id)
+        let subtitle = [item.warehouse, item.serial?.isEmpty == false ? item.serial : item.receiptNumber]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return Button {
+            if !batchMode { stockDetail = item }
+            else if checked { selected.remove(item.id) }
+            else { selected.insert(item.id) }
+        } label: {
+            HStack(spacing: 9) {
+                if batchMode {
+                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(Palette.accent).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.catalogName).font(.subheadline.weight(.semibold))
+                    if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("\(item.quantity ?? "") \(item.unit ?? "")").font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(Palette.accent)
+                    Text("可用").font(.caption2).foregroundStyle(.secondary)
+                }
+                if !batchMode { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true) }
+            }
+            .frame(minHeight: 48)
+            .contentShape(.rect)
+            .accessibilityElement(children: .combine)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+    }
+
+    private func stockDetails(_ item: StockRecord) -> some View {
+        let related = page?.items.filter { $0.skuId == item.skuId && $0.warehouseId == item.warehouseId } ?? []
+        return SwiftSheet(title: item.catalogName, close: { stockDetail = nil }, primaryTitle: ship == nil ? nil : "出库",
+            primaryAction: { stockDestination = .shipment(item); stockDetail = nil }) {
+            SwiftCard {
+                Text("可用 \(item.quantity ?? "") \(item.unit ?? "")")
+                    .font(.title2.bold().monospacedDigit()).foregroundStyle(Palette.accent)
+                VisibleFields(entries: [
+                    ("SKU", item.code), ("仓库", item.warehouse), ("供应商", item.supplier),
+                    ("入库批次", item.receiptNumber), (item.serialLabel ?? "SN", item.serial),
+                    ("库存金额（CNY）", item.priced == false ? "待补价格" : item.stockValue),
+                    ("商品条码", item.barcode?.isEmpty == false ? item.barcode : item.productBarcode)
+                ] + (item.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
+            }
+            if open != nil, item.receiptId != nil {
+                WorkspaceRow(title: "查看入库单", icon: "doc.text") { stockDestination = .document(item); stockDetail = nil }
+            }
+            if ship != nil && item.serial?.isEmpty == false && related.count > 1 {
+                Button("选中本页同商品（\(related.count) 件）") {
+                    selected = Set(related.map(\.id)); batchMode = true; stockDetail = nil
+                }.buttonStyle(SwiftAction())
+            }
+        }
+    }
+
+    private func openStockDestination() {
+        let destination = stockDestination
+        stockDestination = nil
+        switch destination {
+        case .document(let item): open?(item)
+        case .shipment(let item): startShipment([item])
+        case nil: break
         }
     }
 
@@ -492,19 +648,6 @@ struct RecordList: View {
                 ("备注", path == "/suppliers" ? item.note : nil), ("当前未付（CNY）", path == "/suppliers" || finance ? item.outstanding : nil),
                 (item.serialLabel ?? "SN", item.serial)]
                 + (item.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
-            if path == "/inventory" {
-                if let ship {
-                    let related = (page?.items ?? []).filter { $0.skuId == item.skuId && $0.warehouseId == item.warehouseId }
-                    if item.serial?.isEmpty == false && related.count > 1 {
-                        Button("选同商品（\(related.count)）") { selected.formUnion(related.map(\.id)) }.buttonStyle(SwiftAction())
-                    }
-                    Toggle("选择批次", isOn: Binding(get: { selected.contains(item.id) }, set: {
-                        if $0 { selected.insert(item.id) } else { selected.remove(item.id) }
-                    }))
-                    Button("出库") { ship([item]) }.buttonStyle(SwiftAction(primary: true))
-                }
-                Button("查看入库单") { open?(item) }.buttonStyle(SwiftAction())
-            }
             if path == "/suppliers" {
                 if let open { Button("编辑供应商") { open(item) }.buttonStyle(SwiftAction()) }
                 if let settle, (Decimal(string: item.outstanding ?? "") ?? 0) > 0 {
@@ -551,9 +694,13 @@ struct ChoiceList: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.name ?? "").font(.headline)
                             let detail = choiceDetail(item)
-                            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.buttonStyle(SwiftAction())
+                            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(.rect)
+                    }.buttonStyle(.plain)
                 }
                 if !cursor.isEmpty { Button("首页") { cursor = "" }.buttonStyle(SwiftAction()) }
                 if let next = result.nextCursor { Button("下一页") { cursor = next }.buttonStyle(SwiftAction()) }
@@ -774,6 +921,8 @@ struct VisibleFields: View {
 struct DateInput: View {
     let label: String
     @Binding var value: String
+    @State private var showingPicker = false
+    @State private var draft = Date()
 
     private var formatter: DateFormatter {
         let formatter = DateFormatter()
@@ -784,15 +933,22 @@ struct DateInput: View {
     }
 
     var body: some View {
-        HStack {
-            if value.isEmpty {
-                Button(label) { value = formatter.string(from: .now) }.buttonStyle(SwiftAction())
-            } else {
-                DatePicker(label, selection: Binding(get: { formatter.date(from: value) ?? .now },
-                    set: { value = formatter.string(from: $0) }), displayedComponents: .date)
+        WorkspaceRow(title: label, value: value.isEmpty ? "选择日期" : value, icon: "calendar") {
+            draft = formatter.date(from: value) ?? .now
+            showingPicker = true
+        }
+        .sheet(isPresented: $showingPicker) {
+            SwiftSheet(title: label, width: 380, close: { showingPicker = false },
+                primaryTitle: "确定", primaryAction: {
+                    value = formatter.string(from: draft)
+                    showingPicker = false
+                }) {
+                DatePicker(label, selection: $draft, displayedComponents: .date)
+                    .datePickerStyle(.graphical)
                     .environment(\.timeZone, .gmt)
-                Button("清除") { value = "" }.buttonStyle(SwiftAction())
-                    .accessibilityLabel("清除\(label)")
+                if !value.isEmpty {
+                    Button("清除日期") { value = ""; showingPicker = false }.frame(minHeight: 44)
+                }
             }
         }
     }
@@ -874,9 +1030,10 @@ private struct StatementEditor: View {
     @State private var busy = false
     @State private var error: String?
     @State private var preview: PrintableDocument?
+    @State private var proceedToSettlement = false
 
     var body: some View {
-        SwiftSheet(title: choosing ? "选择供应商" : "制单 · 供应商入库汇总", locked: busy, width: 530,
+        SwiftSheet(title: choosing ? "选择供应商" : "供应商入库汇总", locked: busy, width: 530,
             close: { if choosing { choosing = false } else { close() } },
             primaryTitle: choosing ? nil : busy ? "生成中…" : "生成预览",
             primaryDisabled: supplier == nil || from.isEmpty || to.isEmpty,
@@ -885,18 +1042,31 @@ private struct StatementEditor: View {
             if choosing {
                 ChoiceList(api: api, path: "/suppliers", warehouse: warehouse) { supplier = $0; choosing = false }
             } else {
-                Button(supplier?.nameAndCode ?? "选择供应商") { choosing = true }.buttonStyle(SwiftAction()).disabled(busy)
-                DateInput(label: "开始日期", value: $from).disabled(busy)
-                DateInput(label: "结束日期", value: $to).disabled(busy)
-                Picker("纸张", selection: $paper) {
-                    Text("241 × 93 mm 连续纸").tag("continuous")
-                    Text("A4").tag("a4")
+                SwiftCard {
+                    SectionHeading("制单范围")
+                    WorkspaceRow(title: "供应商", value: supplier?.nameAndCode ?? "选择供应商", icon: "person.crop.circle") {
+                        choosing = true
+                    }
+                    DateInput(label: "开始日期", value: $from)
+                    DateInput(label: "结束日期", value: $to)
+                }.disabled(busy)
+                SwiftCard {
+                    Picker("纸张", selection: $paper) {
+                        Text("241 × 93 mm 连续纸").tag("continuous")
+                        Text("A4").tag("a4")
+                    }
                 }.disabled(busy)
             }
         }
-        .sheet(item: $preview) { document in PrintSheet(document: document, settle: pay.map { callback in
-            { if let supplier { preview = nil; callback(supplier, from, to) } }
-        }, close: { preview = nil }) }
+        .sheet(item: $preview, onDismiss: {
+            if proceedToSettlement, let supplier { pay?(supplier, from, to) }
+            proceedToSettlement = false
+        }) { document in
+            PrintSheet(document: document, settle: pay == nil ? nil : {
+                proceedToSettlement = true
+                preview = nil
+            }, close: { preview = nil })
+        }
         .task {
             if supplier == nil { supplier = initialSupplier }
             do {
@@ -977,6 +1147,7 @@ private struct FinanceView: View {
     let api: SwiftAPI
     let warehouse: String
     let revision: Int
+    @State private var selectingPeriod = false
     @State private var from = ""
     @State private var to = ""
     @State private var queryFrom = ""
@@ -986,45 +1157,92 @@ private struct FinanceView: View {
     @State private var error: String?
 
     var body: some View {
-        SwiftCard {
-            DateInput(label: "开始日期", value: $from)
-            DateInput(label: "结束日期", value: $to)
-            HStack {
-                Button("查询") { queryFrom = from; queryTo = to; refresh += 1 }.buttonStyle(SwiftAction(primary: true))
-                Button("今天") { from = ""; to = ""; queryFrom = ""; queryTo = ""; refresh += 1 }.buttonStyle(SwiftAction())
+        VStack(alignment: .leading, spacing: 12) {
+            WorkspaceRow(title: "统计期间", value: period, icon: "calendar") {
+                from = queryFrom
+                to = queryTo
+                selectingPeriod = true
             }
-            ErrorMessage(message: error)
-            if let report {
-                Text("\(report.from) 至 \(report.to) · \(report.currency)").font(.headline)
-                Text("组织时区 \(report.timezone)").font(.caption)
-                Text("当前已计价库存 · \(report.stockValue)")
-                Text("当前供应商欠款 · \(report.outstanding)")
-                Text("未计价库存项 · \(report.unpricedBalances)")
-                values(report.totals)
-            } else if error == nil { ProgressView("正在加载") }
-        }
-        if let report, report.days.count > 1 {
-            ForEach(report.days, id: \.date) { day in
+            .padding(.horizontal, 8)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
+            if let error {
+                ErrorMessage(message: error)
+                Button("重试") { refresh += 1 }.buttonStyle(SwiftAction())
+            } else if let report {
                 SwiftCard {
-                    Text(day.date).font(.headline)
-                    values(day)
+                    SectionHeading("当前余额")
+                    metric("已计价库存", report.stockValue, emphasized: true)
+                    metric("供应商欠款", report.outstanding, emphasized: true)
+                    metric("未计价库存项", String(report.unpricedBalances))
                 }
+                SwiftCard {
+                    SectionHeading("期间汇总")
+                    Text("组织时区 \(report.timezone)").font(.caption).foregroundStyle(.secondary)
+                    values(report.totals)
+                }
+                if report.days.count > 1 {
+                    SectionHeading("每日明细")
+                    ForEach(report.days, id: \.date) { day in
+                        SwiftCard {
+                            SectionHeading(day.date)
+                            values(day)
+                        }
+                    }
+                }
+            } else {
+                ProgressView("正在加载")
             }
         }
-        Color.clear.frame(height: 0)
-            .task(id: "\(warehouse)|\(revision)|\(refresh)") {
-                report = nil
-                error = nil
-                do { report = try await api.finance(warehouse: warehouse, from: queryFrom, to: queryTo) }
-                catch is CancellationError {}
-                catch { self.error = error.localizedDescription }
+        .sheet(isPresented: $selectingPeriod) {
+            SwiftSheet(title: "统计期间", width: 420, close: { selectingPeriod = false }, primaryTitle: "查询",
+                primaryAction: { queryFrom = from; queryTo = to; refresh += 1; selectingPeriod = false }) {
+                SwiftCard {
+                    DateInput(label: "开始日期", value: $from)
+                    Divider()
+                    DateInput(label: "结束日期", value: $to)
+                }
+                Button("今天") { queryFrom = ""; queryTo = ""; refresh += 1; selectingPeriod = false }
+                    .buttonStyle(SwiftAction())
             }
+        }
+        .task(id: "\(warehouse)|\(revision)|\(refresh)") {
+            report = nil
+            error = nil
+            do { report = try await api.finance(warehouse: warehouse, from: queryFrom, to: queryTo) }
+            catch is CancellationError {}
+            catch { self.error = error.localizedDescription }
+        }
     }
 
+    private var period: String {
+        if let report {
+            let dates = report.from == report.to ? report.from : "\(report.from) 至 \(report.to)"
+            return "\(dates) · \(report.currency)"
+        }
+        let dates = [queryFrom, queryTo].filter { !$0.isEmpty }
+        if dates.isEmpty { return "今天" }
+        return queryFrom == queryTo ? queryFrom : dates.joined(separator: " 至 ")
+    }
+
+    private func metric(_ label: String, _ value: String, emphasized: Bool = false) -> some View {
+        LabeledContent {
+            Text(value).fontWeight(emphasized ? .bold : .medium).monospacedDigit()
+                .foregroundStyle(emphasized ? Palette.accent : Color.primary)
+        } label: {
+            Text(label).foregroundStyle(.secondary)
+        }.font(.subheadline)
+    }
+
+    @ViewBuilder
     private func values(_ day: FinancialDay) -> some View {
-        VisibleFields(entries: [("入库金额", day.receipts), ("出库金额", day.shipments), ("已计价出库成本", day.shipmentCost),
-            ("销售毛利", day.grossProfit.isEmpty ? "成本或售价缺失" : day.grossProfit), ("供应商净付款", day.payments),
-            ("未定价入库笔数", String(day.unpricedReceipts)), ("金额或成本不全的出库笔数", String(day.incompleteShipments))])
+        metric("入库金额", day.receipts)
+        metric("出库金额", day.shipments)
+        metric("已计价出库成本", day.shipmentCost)
+        metric("供应商净付款", day.payments)
+        Divider()
+        metric("销售毛利", day.grossProfit.isEmpty ? "成本或售价缺失" : day.grossProfit, emphasized: true)
+        metric("未定价入库笔数", String(day.unpricedReceipts))
+        metric("金额或成本不全的出库笔数", String(day.incompleteShipments))
     }
 }
 

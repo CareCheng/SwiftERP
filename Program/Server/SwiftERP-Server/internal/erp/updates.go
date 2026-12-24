@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"swifterp/internal/release"
 )
 
 func (a *app) updateRoutes(mux *http.ServeMux, options ServerOptions, administration *sync.Mutex) {
 	mux.HandleFunc("GET /api/v1/server/update", a.require("web-admin", func(w http.ResponseWriter, r *http.Request, _ principal, _ authentication) error {
 		if options.Updater == nil {
-			send(w, 200, map[string]bool{"available": false})
+			send(w, 200, map[string]any{"available": false, "version": release.Version})
 			return nil
 		}
 		return updateCall(w, r, options, "GET", "/status", nil, 200)

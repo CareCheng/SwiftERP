@@ -1,64 +1,109 @@
-import React, { useEffect, useState } from 'react'
-import { Database, Radio, Save, Server } from 'lucide-react'
+import React, { useEffect, useId, useState } from 'react'
+import { ArrowUpRight, Box, Database, Github, Info, Radio, Save, Server, Tags } from 'lucide-react'
 import { api } from './api'
 import { ServerUpdate } from './updates'
 import { Button, Field, Loading, Notice } from './ui'
 
+const sections = [
+  { key: 'network', label: '网络', icon: Radio, fields: ['origin', 'port'] },
+  { key: 'storage', label: '存储', icon: Database, fields: ['databasePath', 'configPath'] },
+  { key: 'about', label: '关于', icon: Info },
+]
+const projectRepository = 'https://github.com/CareCheng/SwiftERP'
+
+const toDraft = saved => ({ ...saved, port: String(saved.port) })
+
+function changed(editor, field) {
+  return String(editor.draft[field]).trim() !== String(editor.settings.saved[field])
+}
+
+function withSettings(editor, settings, savedFields = []) {
+  const draft = toDraft(settings.saved)
+  if (editor) for (const { fields = [] } of sections) {
+    for (const field of fields) {
+      if (!savedFields.includes(field) && changed(editor, field)) draft[field] = editor.draft[field]
+    }
+  }
+  return { settings, draft }
+}
+
 export function ServerSettings({ onError }) {
-  const [settings, setSettings] = useState(null)
-  const [draft, setDraft] = useState(null)
-  const [error, setError] = useState(null)
+  const id = useId()
+  const [section, setSection] = useState('network')
+  const [showAbout, setShowAbout] = useState(false)
+  const [editor, setEditor] = useState(null)
+  const [feedback, setFeedback] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [saved, setSaved] = useState(false)
   const [reload, setReload] = useState(0)
+  const { settings, draft } = editor ?? {}
+  const settingsError = feedback?.kind === 'read' ? feedback.error : null
+
   useEffect(() => {
     let active = true
     api('/server/settings').then(result => {
-      if (!active) return
-      setSettings(result)
-      setDraft({ ...result.saved, port: String(result.saved.port) })
-      setError(null)
+      if (active) setEditor(previous => withSettings(previous, result))
     }).catch(error => {
       if (!active) return
-      setError(error)
+      setFeedback({ kind: 'read', error })
       onError(error)
     })
     return () => { active = false }
   }, [reload])
 
-  const update = (field, value) => {
-    setSaved(false)
-    setDraft(previous => ({ ...previous, [field]: value }))
+  function select(key) {
+    setSection(key)
+    if (key === 'about') setShowAbout(true)
   }
-  const same = (value, other) => String(value.port) === String(other.port) && value.origin.trim() === other.origin &&
-    value.databasePath === other.databasePath && value.configPath === other.configPath
-  const dirty = draft && !same(draft, settings.saved)
-  const site = parseSite(draft?.origin.trim())
-  const pendingDomain = site?.protocol === 'https:' || site?.hostname === 'localhost' ? site.hostname : ''
-  const domainChanges = settings?.rpId && draft?.origin.trim() !== settings.current.origin && pendingDomain !== settings.rpId
 
-  async function submit(event) {
+  function selectWithKey(event, index) {
+    const count = sections.length
+    const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key]
+    if (next === undefined) return
     event.preventDefault()
-    if (!dirty) return
-    if (!/^\d+$/.test(draft.port) || Number(draft.port) < 1 || Number(draft.port) > 65535) {
-      setError('端口须为 1–65535 的整数')
+    const key = sections[next].key
+    select(key)
+    document.getElementById(`${id}-tab-${key}`).focus()
+  }
+
+  function retryRead() {
+    setFeedback(null)
+    setReload(value => value + 1)
+  }
+
+  function update(field, value) {
+    setFeedback(previous => previous?.kind === section && previous.error?.status !== 412 ? null : previous)
+    setEditor(previous => ({ ...previous, draft: { ...previous.draft, [field]: value } }))
+  }
+
+  function restore(fields) {
+    setFeedback(null)
+    setEditor(previous => withSettings(previous, previous.settings, fields))
+  }
+
+  async function submit(event, key, fields) {
+    event.preventDefault()
+    if (!fields.some(field => changed(editor, field))) return
+    const input = { ...toDraft(settings.saved) }
+    for (const field of fields) input[field] = draft[field]
+    const fail = error => setFeedback({ kind: key, error })
+    if (!/^\d+$/.test(input.port) || Number(input.port) < 1 || Number(input.port) > 65535) {
+      fail('端口须为 1–65535 的整数')
       return
     }
-    if (draft.origin.trim() && !site) {
-      setError('请输入含协议的完整访问地址，例如 https://erp.example.com。')
+    if (input.origin.trim() && !parseSite(input.origin.trim())) {
+      fail('请输入含协议的完整访问地址，例如 https://erp.example.com。')
       return
     }
-    setError(null)
+    setFeedback(null)
     setBusy(true)
     try {
       const result = await api('/server/settings', {
-        method: 'PUT', version: settings.version, body: { ...draft, port: Number(draft.port) },
+        method: 'PUT', version: settings.version, body: { ...input, port: Number(input.port) },
       })
-      setSettings(result)
-      setDraft({ ...result.saved, port: String(result.saved.port) })
-      setSaved(true)
+      setEditor(previous => withSettings(previous, result, fields))
+      setFeedback({ kind: key })
     } catch (error) {
-      setError(error)
+      fail(error)
       onError(error)
     } finally {
       setBusy(false)
@@ -66,66 +111,109 @@ export function ServerSettings({ onError }) {
   }
 
   return <div className="server-settings">
-    <div className="settings-feedback">
-      <Notice error={error} />
-      {(!draft || error?.status === 412) && error &&
-        <Button onClick={() => { setError(null); setReload(value => value + 1) }}>重新读取</Button>}
-      {!draft && !error && <Loading />}
-      {settings?.restartRequired
-        ? <div className="settings-warning" role="status"><strong>等待重启</strong>已保存的配置将在重启 SwiftERP 服务后生效。
-          {settings.saved.origin && settings.saved.origin !== settings.current.origin && <span>新访问地址 <b>{settings.saved.origin}</b></span>}</div>
-        : saved && <div className="success" role="status">配置已保存。</div>}
+    <div className="server-tabs glass" role="tablist" aria-label="服务端配置子页面">
+      {sections.map(({ key, label, icon: Icon }, index) => <button type="button" key={key}
+        id={`${id}-tab-${key}`} role="tab" aria-selected={section === key} aria-controls={`${id}-panel-${key}`}
+        tabIndex={section === key ? 0 : -1} onClick={() => select(key)} onKeyDown={event => selectWithKey(event, index)}>
+        <Icon size={17} aria-hidden="true" />{label}
+      </button>)}
     </div>
-    {settings && <ServerUpdate pendingConfiguration={settings.restartRequired} />}
-    {draft && <div className="server-layout">
-      <form className="settings-card server-draft" noValidate onSubmit={submit}>
-        <div className="settings-title">
-          <span><Radio size={19} aria-hidden="true" /></span>
-          <div><h2>网络与 Passkey</h2><p>各端通过同一访问地址连接 SwiftERP。</p></div>
-        </div>
-        <Field label="访问地址" value={draft.origin} change={value => update('origin', value)} inputMode="url"
-          placeholder="https://erp.example.com" aria-describedby="server-origin-hint" disabled={busy} />
-        <p className="setting-hint" id="server-origin-hint">填写浏览器实际使用的 HTTPS 地址。Passkey 域名自动取自该地址。留空时使用本机地址。</p>
-        {domainChanges && <p className="settings-warning">更换域名后，原 Passkey 仍绑定旧域名。启用两步验证的用户应先确认能用验证器或恢复码登录，再在新域名下添加 Passkey。</p>}
-        <div className="server-port">
-          <Field label="监听端口" value={draft.port} change={value => update('port', value)} inputMode="numeric" required disabled={busy} />
-        </div>
-        <div className="settings-title server-storage-title">
-          <span><Database size={19} aria-hidden="true" /></span>
-          <div><h2>存储</h2><p>路径均相对于服务端环境。</p></div>
-        </div>
-        <Field label="数据库文件路径" value={draft.databasePath} change={value => update('databasePath', value)}
-          aria-describedby="server-db-hint" required disabled={busy || settings.managed} />
-        <p className="setting-hint" id="server-db-hint">{settings.managed ? '启动器管理当前数据库。' : '目标文件不存在时会创建新库。原库数据保留在原位置。'}</p>
-        <Field label="配置文件路径" value={draft.configPath} change={value => update('configPath', value)}
-          aria-describedby="server-config-hint" required disabled={busy} />
-        <p className="setting-hint" id="server-config-hint">更换位置时，请使用尚未被占用的 .json 文件名。</p>
-        <footer className="server-form-footer">
-          <p className="setting-hint">变更在服务重启后生效。</p>
-          <div className="settings-actions">
-            <Button onClick={() => {
-              setDraft({ ...settings.saved, port: String(settings.saved.port) })
-              setSaved(false); setError(null)
-            }} disabled={!dirty || busy}>恢复已保存值</Button>
-            <Button type="submit" tone="primary" icon={Save} disabled={!dirty || busy}>{busy ? '正在保存…' : '保存配置'}</Button>
-          </div>
-        </footer>
-      </form>
-      <section className="settings-card server-runtime">
-        <div className="settings-title">
-          <span><Server size={19} aria-hidden="true" /></span>
-          <div><h2>当前运行配置</h2><p>此服务正在使用的地址、端口和文件。</p></div>
-        </div>
-        <dl className="server-current">
-          <div><dt>访问地址</dt><dd>{settings.origin}</dd></div>
-          <div><dt>Passkey 域名</dt><dd>{settings.rpId || '未启用'}</dd></div>
-          <div><dt>监听端口</dt><dd className="numeric">{settings.current.port}</dd></div>
-          <div><dt>数据库文件</dt><dd>{settings.current.databasePath}</dd></div>
-          <div><dt>启动配置文件</dt><dd>{settings.current.configPath}</dd></div>
-        </dl>
-      </section>
+    {section !== 'about' && settings?.restartRequired && <div className="settings-warning" role="status">
+      <strong>等待重启</strong><span>已保存的配置将在重启 SwiftERP 服务后生效。</span>
+      {settings.saved.origin && settings.saved.origin !== settings.current.origin && <span>新访问地址 <b>{settings.saved.origin}</b></span>}
     </div>}
+    {sections.map(({ key, fields }) => <section key={key} id={`${id}-panel-${key}`}
+      role="tabpanel" aria-labelledby={`${id}-tab-${key}`} hidden={section !== key}>
+      {key === 'about' ? showAbout && <div className="server-layout">
+        <ServerUpdate pendingConfiguration={settings?.restartRequired} settingsReady={Boolean(settings) && !settingsError} />
+        <ProjectDetails />
+      </div> : <>
+        {settingsError && <div className="settings-feedback"><Notice error={settingsError} />
+          <Button onClick={retryRead}>重新读取配置</Button></div>}
+        {!draft && !settingsError && <Loading />}
+        {draft && <div className="server-layout">
+          <form className="settings-card server-draft" noValidate onSubmit={event => submit(event, key, fields)}>
+            {key === 'network'
+              ? <NetworkFields draft={draft} settings={settings} update={update} disabled={busy} />
+              : <StorageFields draft={draft} managed={settings.managed} update={update} disabled={busy} />}
+            {feedback?.kind === key && (feedback.error ? <div className="settings-feedback">
+              <Notice error={feedback.error} />
+              {feedback.error.status === 412 && <Button onClick={retryRead}>重新读取配置</Button>}
+            </div> : !settings.restartRequired && <div className="success" role="status">配置已保存。</div>)}
+            <footer className="server-form-footer">
+              <div className="settings-actions">
+                <Button onClick={() => restore(fields)} disabled={busy || !fields.some(field => changed(editor, field))}>恢复已保存值</Button>
+                <Button type="submit" tone="primary" icon={Save}
+                  disabled={busy || Boolean(settingsError) || !fields.some(field => changed(editor, field))}>{busy ? '正在保存…' : '保存配置'}</Button>
+              </div>
+            </footer>
+          </form>
+          <section className="settings-card">
+            <SettingsTitle icon={Server}>当前运行配置</SettingsTitle>
+            <dl className="server-current">
+              {key === 'network' ? <>
+                <div><dt>访问地址</dt><dd>{settings.origin}</dd></div>
+                <div><dt>Passkey 域名</dt><dd>{settings.rpId || '未启用'}</dd></div>
+                <div><dt>监听端口</dt><dd className="numeric">{settings.current.port}</dd></div>
+              </> : <>
+                <div><dt>数据库文件</dt><dd>{settings.current.databasePath}</dd></div>
+                <div><dt>启动配置文件</dt><dd>{settings.current.configPath}</dd></div>
+              </>}
+            </dl>
+          </section>
+        </div>}
+      </>}
+    </section>)}
   </div>
+}
+
+function SettingsTitle({ icon: Icon, children }) {
+  return <div className="settings-title"><span><Icon size={19} aria-hidden="true" /></span><h2>{children}</h2></div>
+}
+
+function NetworkFields({ draft, settings, update, disabled }) {
+  const site = parseSite(draft.origin.trim())
+  const domain = site?.protocol === 'https:' || site?.hostname === 'localhost' ? site.hostname : ''
+  const domainChanges = settings.rpId && draft.origin.trim() !== settings.current.origin && domain !== settings.rpId
+  return <>
+    <SettingsTitle icon={Radio}>网络与 Passkey</SettingsTitle>
+    <Field label="访问地址" value={draft.origin} change={value => update('origin', value)} inputMode="url"
+      placeholder="https://erp.example.com" aria-describedby="server-origin-hint" disabled={disabled} />
+    <p className="setting-hint" id="server-origin-hint">填写浏览器实际使用的 HTTPS 地址。Passkey 域名自动取自该地址。留空时使用本机地址。</p>
+    {domainChanges && <p className="settings-warning">更换域名后，原 Passkey 仍绑定旧域名。启用两步验证的用户应先确认能用验证器或恢复码登录，再在新域名下添加 Passkey。</p>}
+    <div className="server-port">
+      <Field label="监听端口" value={draft.port} change={value => update('port', value)} inputMode="numeric" required disabled={disabled} />
+    </div>
+  </>
+}
+
+function StorageFields({ draft, managed, update, disabled }) {
+  return <>
+    <SettingsTitle icon={Database}>存储路径</SettingsTitle>
+    <p className="setting-hint">以下路径位于服务端环境。</p>
+    <Field label="数据库文件路径" value={draft.databasePath} change={value => update('databasePath', value)}
+      aria-describedby="server-db-hint" required disabled={disabled || managed} />
+    <p className="setting-hint" id="server-db-hint">{managed ? '数据库路径由启动器管理。' : '目标文件不存在时会创建新库。原库数据保留在原位置。'}</p>
+    <Field label="配置文件路径" value={draft.configPath} change={value => update('configPath', value)}
+      aria-describedby="server-config-hint" required disabled={disabled} />
+    <p className="setting-hint" id="server-config-hint">更换位置时，请使用尚未被占用的 .json 文件名。</p>
+  </>
+}
+
+function ProjectDetails() {
+  return <section className="settings-card project-details" aria-labelledby="project-name">
+    <div className="settings-title">
+      <span><Box size={21} aria-hidden="true" /></span>
+      <div><h2 id="project-name">SwiftERP</h2><p>Apache License 2.0</p></div>
+    </div>
+    <p>SwiftERP 是自托管的开源 ERP，用于管理商品、处理仓库出入库和供应商结算。Web、桌面和手机共用同一服务端。</p>
+    <div className="project-links">
+      <a href={projectRepository} target="_blank" rel="noreferrer"><Github size={18} aria-hidden="true" />
+        <span><strong>GitHub 源码</strong><small>CareCheng/SwiftERP</small></span><ArrowUpRight size={16} aria-hidden="true" /></a>
+      <a href={`${projectRepository}/releases`} target="_blank" rel="noreferrer"><Tags size={18} aria-hidden="true" />
+        <span><strong>发行记录</strong><small>版本说明与安装包</small></span><ArrowUpRight size={16} aria-hidden="true" /></a>
+    </div>
+  </section>
 }
 
 function parseSite(value) {

@@ -76,9 +76,11 @@ struct StockEditor: View {
     @State private var barcodeFilter = ""
     @State private var picker: String?
     @State private var initialized = false
+    @State private var initialSupplierStep = true
     @State private var confirmation = false
     @State private var busy = false
     @State private var error: String?
+    @State private var errorAnchor = UUID()
     @State private var key = ""
     @State private var lastPayload: Data?
 
@@ -100,14 +102,23 @@ struct StockEditor: View {
     }
 
     var body: some View {
+        let returning = picker != nil && !(receipt && initialSupplierStep)
         SwiftSheet(title: heading, locked: busy, width: picker != nil ? 485 : confirmation ? 690 : posting ? 780 : kind == .product ? 620 : 480,
-            close: { if picker != nil && picker != "/suppliers" { picker = nil } else { close() } },
+            close: { if returning { picker = nil; barcodeFilter = "" } else { close() } },
             primaryTitle: picker == nil ? (busy ? "正在提交…" : confirmation ? "确认过账" : posting ? "核对单据" : kind == .reversal ? "确认冲销" : "保存") : nil,
-            primaryDisabled: editing && !profileReady, primaryAction: { Task { await submit() } }) {
-            ErrorMessage(message: error)
+            primaryDisabled: editing && !profileReady, primaryAction: { Task { await submit() } },
+            back: returning ? ("返回单据", { picker = nil; barcodeFilter = "" }) :
+                confirmation ? ("返回编辑", { confirmation = false; error = nil }) : nil,
+            scrollTarget: error != nil ? errorAnchor : picker == nil && !confirmation ? expanded : nil) {
+            if let error { ErrorMessage(message: error).id(errorAnchor) }
             if let picker {
                 if picker == "/suppliers" {
-                    Button("跳过供应商") { supplier = nil; dueDate = ""; self.picker = nil }.buttonStyle(SwiftAction())
+                    Text("供应商为选填项。").font(.subheadline).foregroundStyle(.secondary)
+                    Button {
+                        supplier = nil; dueDate = ""; self.picker = nil; initialSupplierStep = false
+                    } label: {
+                        Text(initialSupplierStep ? "跳过供应商" : "不指定供应商").frame(maxWidth: .infinity)
+                    }.buttonStyle(SwiftAction())
                 }
                 ChoiceList(api: api, path: picker, warehouse: picker == "/warehouses" ? scopedWarehouse : picker == "/inventory" ? warehouseID : "", barcode: barcodeFilter,
                     chooseGroup: picker == "/inventory" ? { group in addGroup(group); self.picker = nil } : nil) {
@@ -117,6 +128,7 @@ struct StockEditor: View {
                     default: add($0)
                     }
                     self.picker = nil
+                    initialSupplierStep = false
                     barcodeFilter = ""
                 }
             } else {
@@ -153,8 +165,10 @@ struct StockEditor: View {
         }
         .task {
             do {
-                if posting { businessDate = try await api.clock().today }
-                else if let original, editing {
+                if posting {
+                    let today = try await api.clock().today
+                    if businessDate.isEmpty { businessDate = today }
+                } else if let original, editing {
                     if kind == .product {
                         let profile = try await api.product(original.id)
                         let item = profile.item
@@ -181,8 +195,13 @@ struct StockEditor: View {
 
     private var review: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text([warehouseName, businessDate, supplier?.name ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-            totals
+            SwiftCard {
+                SectionHeading("单据信息")
+                LabeledContent("仓库", value: warehouseName)
+                LabeledContent("业务日期", value: businessDate.isEmpty ? "组织当天" : businessDate)
+                if receipt { LabeledContent("供应商", value: supplier?.name ?? "未指定") }
+                totals
+            }
             let groups = Dictionary(grouping: lines) { line in
                 [line.sku, line.priceValue.map { NSDecimalNumber(decimal: $0).stringValue } ?? ""]
             }
@@ -199,52 +218,74 @@ struct StockEditor: View {
                     VisibleFields(entries: [("批次 / 按件码", references), ("单价（CNY）", line.price.isEmpty ? "待补" : line.price)])
                 }
             }
-            Button("返回编辑") { confirmation = false; error = nil }.buttonStyle(SwiftAction())
         }
     }
 
     private var postingForm: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if receipt {
-                Button(supplier?.name ?? "未指定供应商 · 选择") { picker = "/suppliers" }.buttonStyle(SwiftAction())
-            }
-            Button(warehouseName) { picker = "/warehouses" }.buttonStyle(SwiftAction()).disabled(!receipt && !lines.isEmpty)
-            DateInput(label: "业务日期", value: $businessDate)
-            if !lines.isEmpty { totals }
-            ScrollViewReader { proxy in
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach($lines) { $line in
-                        let detail = [line.item.receiptNumber ?? line.item.code ?? "",
-                            receipt ? line.serial : line.item.serial ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                        SwiftCard {
-                            DisclosureGroup(isExpanded: Binding(get: { expanded == line.id }, set: { expanded = $0 ? line.id : nil })) {
-                                VisibleFields(entries: [("来源供应商", line.item.supplier), ("可用量", line.item.quantity)])
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(alignment: .top, spacing: 12) { lineInputs($line) }.fixedSize(horizontal: true, vertical: false)
-                                    VStack(alignment: .leading, spacing: 10) { lineInputs($line) }
-                                }
-                                CustomFieldInputs(fields: $line.fields, title: receipt ? "入库信息" : "附加信息", locked: line.locked)
-                                Button("移除商品") { let id = line.id; lines.removeAll { $0.id == id }; expanded = nil }.buttonStyle(SwiftAction())
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(line.item.catalogName).font(.headline)
-                                    Text("\(line.quantity) \(line.item.unit ?? "") · \(line.price.isEmpty ? "待补价格" : "¥" + line.price)")
-                                        .font(.subheadline).monospacedDigit()
-                                    if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
-                                }
-                            }
-                        }.id(line.id)
+            SwiftCard {
+                SectionHeading("单据信息")
+                if receipt {
+                    WorkspaceRow(title: "供应商（选填）", value: supplier?.name ?? "未指定供应商", icon: "person.crop.circle") {
+                        picker = "/suppliers"
                     }
-                }.onChange(of: expanded) { _, selected in
-                    if let selected { proxy.scrollTo(selected, anchor: .top) }
+                    Divider()
                 }
+                WorkspaceRow(title: receipt ? "入库仓库" : "出库仓库", value: warehouseName, icon: "building.2",
+                    action: receipt || lines.isEmpty ? { picker = "/warehouses" } : nil)
+                Divider()
+                DateInput(label: "业务日期", value: $businessDate)
             }
-            HStack {
-                Button(receipt ? "添加商品" : "添加库存批次") { barcodeFilter = ""; picker = receipt ? "/products" : "/inventory" }.buttonStyle(SwiftAction())
+            SectionHeading(receipt ? "商品明细" : "出库明细")
+            if !lines.isEmpty { totals }
+            HStack(spacing: 8) {
+                Button {
+                    barcodeFilter = ""; picker = receipt ? "/products" : "/inventory"
+                } label: {
+                    Label(receipt ? "添加商品" : "添加库存批次", systemImage: "plus").frame(maxWidth: .infinity)
+                }.buttonStyle(SwiftAction())
                 if receipt { ScanButton(label: "扫码匹配商品", maxBytes: 100) { barcode in Task { await scan(barcode) } } }
             }.disabled(lines.count >= 50)
-            if supplier != nil { DateInput(label: "付款到期日", value: $dueDate) }
-            SwiftField(label: "单据备注", value: $note)
+            ForEach($lines) { $line in
+                let detail = [line.item.receiptNumber ?? line.item.code ?? "",
+                    receipt ? line.serial : line.item.serial ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                SwiftCard {
+                    DisclosureGroup(isExpanded: Binding(get: { expanded == line.id }, set: { expanded = $0 ? line.id : nil })) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Divider()
+                            VisibleFields(entries: [("来源供应商", line.item.supplier), ("可用量", line.item.quantity)])
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top, spacing: 12) { lineInputs($line) }.fixedSize(horizontal: true, vertical: false)
+                                VStack(alignment: .leading, spacing: 10) { lineInputs($line) }
+                            }
+                            CustomFieldInputs(fields: $line.fields, title: receipt ? "入库信息" : "附加信息", locked: line.locked)
+                            HStack(spacing: 8) {
+                                Button("移除明细", role: .destructive) {
+                                    let id = line.id
+                                    lines.removeAll { $0.id == id }
+                                    expanded = nil
+                                }.frame(minHeight: 44)
+                                if receipt {
+                                    Button { expanded = nil } label: { Text("确定").frame(maxWidth: .infinity) }
+                                        .buttonStyle(SwiftAction(primary: true))
+                                }
+                            }
+                        }.padding(.top, 8)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(line.item.catalogName).font(.headline)
+                            Text("\(line.quantity) \(line.item.unit ?? "") · \(line.price.isEmpty ? "待补价格" : "¥" + line.price)")
+                                .font(.subheadline).monospacedDigit()
+                            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                        }.frame(minHeight: 44, alignment: .leading)
+                    }
+                }.id(line.id)
+            }
+            SwiftCard {
+                SectionHeading("附加信息")
+                if supplier != nil { DateInput(label: "付款到期日", value: $dueDate) }
+                SwiftField(label: "单据备注", value: $note)
+            }
         }
     }
 
@@ -269,14 +310,27 @@ struct StockEditor: View {
 
     private var catalogForm: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SwiftField(label: kind == .product ? "商品名称" : kind == .supplier ? "供应商名称" : "仓库名称", value: $name)
-            if kind != .product { SwiftField(label: kind == .supplier ? "供应商编码" : "仓库编码", value: $code) }
-            if kind == .product {
-                SwiftField(label: "基本单位", value: $unit)
-                Toggle("入库时录入每件 SN", isOn: $serialTracking).onChange(of: serialTracking) { _, enabled in
-                    if enabled && serialLabel.isEmpty { serialLabel = "SN 码" }
+            SwiftCard {
+                SectionHeading("基本资料")
+                SwiftField(label: kind == .product ? "商品名称" : kind == .supplier ? "供应商名称" : "仓库名称", value: $name)
+                if kind != .product { Text(code.isEmpty ? "编码由系统生成" : "编码 \(code)").foregroundStyle(.secondary) }
+                if kind == .warehouse { SwiftField(label: "仓库地址", value: $address) }
+                if kind == .supplier {
+                    SwiftField(label: "联系人", value: $contact)
+                    SwiftField(label: "电话", value: $phone, keyboard: .phonePad)
+                    SwiftField(label: "备注", value: $note)
                 }
-                if serialTracking { SwiftField(label: "按件码名称", value: $serialLabel) }
+                if kind == .product {
+                    SwiftField(label: "基本单位", value: $unit)
+                    Toggle("入库时录入每件 SN", isOn: $serialTracking).onChange(of: serialTracking) { _, enabled in
+                        if enabled && serialLabel.isEmpty { serialLabel = "SN 码" }
+                    }
+                    if serialTracking { SwiftField(label: "按件码名称", value: $serialLabel) }
+                }
+            }
+            if kind == .product {
+                SectionHeading("商品规格")
+                if !editing { Text("保存后自动生成 SKU").font(.subheadline).foregroundStyle(.secondary) }
                 if variants.count > 1 || !productBarcode.isEmpty {
                     SwiftField(label: "商品通用码", value: $productBarcode, scanLimit: 100)
                 }
@@ -295,16 +349,9 @@ struct StockEditor: View {
                 Button("添加规格") { variants.append(ProductVariant()) }.buttonStyle(SwiftAction()).disabled(variants.count >= 50)
                 CustomFieldInputs(fields: $customFields, title: "商品自定义字段")
                 CustomFieldInputs(fields: $receiptFields, title: "入库信息模板")
-            } else {
-                if !code.isEmpty { Text("编码 \(code)").font(.subheadline) }
-                if kind == .warehouse { SwiftField(label: "仓库地址", value: $address) }
-                if kind == .supplier {
-                    SwiftField(label: "联系人", value: $contact)
-                    SwiftField(label: "电话", value: $phone)
-                    SwiftField(label: "备注", value: $note)
-                    ReceivingFields(accounts: $accounts).disabled(editing && !profileReady)
-                    CustomFieldInputs(fields: $customFields)
-                }
+            } else if kind == .supplier {
+                ReceivingFields(accounts: $accounts).disabled(editing && !profileReady)
+                CustomFieldInputs(fields: $customFields)
             }
         }
     }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,20 +38,33 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,7 +72,8 @@ import androidx.compose.ui.unit.dp
 
 private val lightColors = lightColorScheme(
     primary = Color(0xff2457d4), onPrimary = Color.White, primaryContainer = Color(0xffe6eeff),
-    onPrimaryContainer = Color(0xff204db2), background = Color(0xffedf2fa), surface = Color.White,
+    onPrimaryContainer = Color(0xff204db2), secondaryContainer = Color(0xffe6eeff),
+    onSecondaryContainer = Color(0xff204db2), background = Color(0xffedf2fa), surface = Color.White,
     surfaceVariant = Color(0xfff1f5fb), onSurface = Color(0xff17243b), onSurfaceVariant = Color(0xff50627d),
     outline = Color(0xff607591), outlineVariant = Color(0xffd8e2ef),
     errorContainer = Color(0xffffedf2), onErrorContainer = Color(0xffa62642),
@@ -66,7 +81,8 @@ private val lightColors = lightColorScheme(
 
 private val darkColors = darkColorScheme(
     primary = Color(0xff9bb6ff), onPrimary = Color(0xff10264e), primaryContainer = Color(0xff283d65),
-    onPrimaryContainer = Color(0xffb7caff), background = Color(0xff101827), surface = Color(0xff192539),
+    onPrimaryContainer = Color(0xffb7caff), secondaryContainer = Color(0xff283d65),
+    onSecondaryContainer = Color(0xffb7caff), background = Color(0xff101827), surface = Color(0xff192539),
     surfaceVariant = Color(0xff233249), onSurface = Color(0xfff1f5ff), onSurfaceVariant = Color(0xffb6c5dd),
     outline = Color(0xffa8bedb), outlineVariant = Color(0xff35475e),
     errorContainer = Color(0xff4c293b), onErrorContainer = Color(0xffffabba),
@@ -107,18 +123,44 @@ internal fun workspaceBackground(): Brush {
 }
 
 @Composable
-internal fun Modifier.glass(): Modifier {
+internal fun supportsGlassBackdrop(): Boolean = Build.VERSION.SDK_INT >= 31 && !LocalSolidGlass.current
+
+@Composable
+internal fun Modifier.glass(
+    backdrop: GraphicsLayer? = null,
+    backdropOrigin: () -> Offset = { Offset.Zero },
+): Modifier {
     val shape = RoundedCornerShape(25.dp)
     val colors = MaterialTheme.colorScheme
     val solid = LocalSolidGlass.current
-    val fill = Brush.verticalGradient(listOf(
-        colors.surface,
-        colors.surface.copy(alpha = if (solid) 1f else .84f),
-    ))
-    return shadow(3.dp, shape)
+    val sample = if (backdrop != null && supportsGlassBackdrop()) {
+        val blurred = rememberGraphicsLayer()
+        var position by remember { mutableStateOf(Offset.Zero) }
+        Modifier.onGloballyPositioned { position = it.positionInRoot() }
+            .drawWithCache {
+                val spread = 22.dp.roundToPx()
+                val radius = 15.dp.toPx()
+                blurred.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+                val buffer = IntSize(size.width.toInt() + spread * 2, size.height.toInt() + spread * 2)
+                onDrawBehind {
+                    val inset = position - backdropOrigin()
+                    blurred.record(size = buffer) {
+                        translate(spread - inset.x, spread - inset.y) { drawLayer(backdrop) }
+                    }
+                    translate(-spread.toFloat(), -spread.toFloat()) { drawLayer(blurred) }
+                }
+            }
+    } else Modifier
+    val fill = if (solid) Brush.verticalGradient(listOf(colors.surface, colors.surface))
+        else if (backdrop != null) Brush.verticalGradient(listOf(colors.surface.copy(alpha = .78f), colors.surface.copy(alpha = .69f)))
+        else Brush.verticalGradient(listOf(colors.surface, colors.surface.copy(alpha = .93f)))
+    val edge = if (solid) Brush.verticalGradient(listOf(colors.outline, colors.outline))
+        else Brush.verticalGradient(listOf(colors.surface.copy(alpha = .95f), colors.outlineVariant))
+    return shadow(4.dp, shape)
         .clip(shape)
+        .then(sample)
         .background(fill)
-        .border(1.dp, if (solid) colors.outline else colors.outlineVariant, shape)
+        .border(1.dp, edge, shape)
 }
 
 @Composable
@@ -144,10 +186,11 @@ internal fun Action(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
     icon: WorkspaceGlyph? = null,
+    leadingIcon: WorkspaceGlyph? = null,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(50)
+    val shape = RoundedCornerShape(14.dp)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val focused by interaction.collectIsFocusedAsState()
@@ -167,7 +210,41 @@ internal fun Action(
     ) {
         val color = if (primary) colors.onPrimary else colors.onSurface
         if (icon != null) Box(Modifier.semantics { contentDescription = text }) { WorkspaceIcon(icon, color) }
-        else Text(text, color = color, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+        else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (leadingIcon != null) WorkspaceIcon(leadingIcon, color)
+            Text(text, color = color, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+internal fun SectionTitle(text: String) {
+    Text(text, modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+}
+
+@Composable
+internal fun SelectionRow(
+    title: String,
+    detail: String? = null,
+    glyph: WorkspaceGlyph? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (glyph != null) WorkspaceIcon(glyph, colors.primary)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.labelLarge,
+                color = if (detail == null) colors.onSurface else colors.onSurfaceVariant)
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+        }
+        if (enabled) WorkspaceIcon(WorkspaceGlyph.Chevron, colors.onSurfaceVariant)
     }
 }
 

@@ -84,10 +84,16 @@ struct AboutApp: View {
         SwiftSheet(title: "关于 SwiftERP", width: 450, close: close) {
             SwiftCard {
                 Text("当前版本 \(AppUpdates.currentVersion)（\(AppUpdates.currentBuild)）")
-                Toggle("检查发布候选", isOn: Binding(
+                SectionHeading("更新渠道")
+                Picker("更新渠道", selection: Binding(
                     get: { updates.candidates },
                     set: { enabled in Task { await updates.setCandidates(enabled) } }
-                )).disabled(updates.checking)
+                )) {
+                    Text("稳定版").tag(false)
+                    Text("发布候选").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .disabled(updates.checking)
                 if let available = updates.available {
                     Text("发现新版本 \(available.version)").font(.headline)
                     if !available.notes.isEmpty { Text(verbatim: available.notes) }

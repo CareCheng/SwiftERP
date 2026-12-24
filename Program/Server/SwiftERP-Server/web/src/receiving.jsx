@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
+import { ImagePlus } from 'lucide-react'
 import jsQR from 'jsqr'
 import QRCode from 'qrcode'
 import { api, listPath, newRequestKey } from './api'
@@ -21,8 +22,8 @@ function PaymentCode({ payload }) {
 }
 
 async function importCode(file) {
-  if (file.size > 12 * 1024 * 1024) throw new Error('请选择小于 12 MB 的图片')
-  const image = await createImageBitmap(file)
+  if (file.size > 12 * 1024 * 1024) throw new Error('请选择不超过 12 MB 的图片')
+  const image = await createImageBitmap(file).catch(() => { throw new Error('无法读取此图片，请选择其他图片') })
   try {
     const scale = Math.min(1, 2000 / Math.max(image.width, image.height))
     const canvas = document.createElement('canvas')
@@ -54,6 +55,8 @@ export function ReceivingFields({ accounts, change, importing, disabled }) {
 }
 
 function ReceivingRow({ account, update, remove, importing }) {
+  const imageInput = useRef(null)
+  const imageHint = useId()
   const [error, setError] = useState(null)
   const [reading, setReading] = useState(false)
   const [preview, setPreview] = useState(false)
@@ -77,11 +80,22 @@ function ReceivingRow({ account, update, remove, importing }) {
         change={value => update({ account: value })} required={account.method === 'bank'} />
       {account.method === 'bank' && <Field label="开户行" value={account.bank} change={bank => update({ bank })} />}
     </div>
-    {account.method !== 'bank' && <div className="scope-row">
-      <label className="field"><span>导入官方收款码</span><input type="file" accept="image/*" disabled={reading}
-        onChange={event => { readImage(event.target.files?.[0]); event.target.value = '' }} /></label>
-      {account.qr && <><Button disabled={reading} onClick={() => setPreview(!preview)}>{preview ? '收起二维码' : '查看二维码'}</Button>
-        <Button disabled={reading} onClick={() => { update({ qr: '' }); setPreview(false) }}>移除二维码</Button></>}
+    {account.method !== 'bank' && <div className="image-import">
+      <div>
+        <strong>官方收款码</strong>
+        <p className="setting-hint" id={imageHint} role="status">
+          {reading ? '正在识别图片…' : account.qr ? '已导入收款码' : '请选择不超过 12 MB 的图片'}
+        </p>
+      </div>
+      <input ref={imageInput} type="file" aria-label="导入官方收款码" accept="image/*" hidden disabled={reading}
+        onChange={event => { readImage(event.target.files?.[0]); event.target.value = '' }} />
+      <div className="image-import-actions">
+        <Button icon={ImagePlus} aria-describedby={imageHint} disabled={reading} onClick={() => imageInput.current.click()}>
+          {account.qr ? '更换图片' : '选择图片'}
+        </Button>
+        {account.qr && <><Button aria-expanded={preview} disabled={reading} onClick={() => setPreview(!preview)}>{preview ? '收起二维码' : '查看二维码'}</Button>
+          <Button disabled={reading} onClick={() => { update({ qr: '' }); setPreview(false); setError(null) }}>移除二维码</Button></>}
+      </div>
     </div>}
     <Notice error={error} />
     {preview && account.qr && <PaymentCode payload={account.qr} />}

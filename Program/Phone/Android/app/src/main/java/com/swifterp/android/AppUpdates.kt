@@ -3,15 +3,15 @@ package com.swifterp.android
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
-import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -107,10 +107,14 @@ internal fun AboutPopup(updates: AppUpdates, close: () -> Unit) {
     Popup("关于 SwiftERP", close) {
         Card {
             Text("当前版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(updates.candidates, { enabled -> scope.launch { updates.changeChannel(enabled) } },
-                    enabled = !updates.checking)
-                Text("检查发布候选")
+            SectionTitle("更新渠道")
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                listOf("稳定版", "发布候选").forEachIndexed { index, label ->
+                    val candidate = index == 1
+                    SegmentedButton(selected = updates.candidates == candidate, enabled = !updates.checking,
+                        onClick = { if (updates.candidates != candidate) scope.launch { updates.changeChannel(candidate) } },
+                        shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {}) { Text(label) }
+                }
             }
             updates.available?.let {
                 Text("发现新版本 ${it.version}")

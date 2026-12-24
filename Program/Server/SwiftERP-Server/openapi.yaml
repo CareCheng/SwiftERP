@@ -92,7 +92,7 @@ paths:
       operationId: getServerUpdate
       security:
         - WebSession: []
-      description: 由同源 Web 系统管理员读取启动器状态。available 表示当前实例是否可以安装官方更新。
+      description: 由同源 Web 系统管理员读取当前运行版本及启动器状态。available 表示当前实例是否可以安装官方更新。
       responses:
         '200':
           description: 服务端更新状态

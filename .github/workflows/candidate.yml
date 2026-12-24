@@ -30,9 +30,11 @@ jobs:
         id: version
         env:
           SERVER_PUBLIC: ${{ vars.SWIFTERP_SERVER_UPDATE_PUBLIC_KEY }}
-          DESKTOP_PUBLIC: ${{ vars.SWIFTERP_DESKTOP_UPDATE_PUBLIC_KEY }}
           SERVER_SECRET_SET: ${{ secrets.SWIFTERP_SERVER_UPDATE_SEED != '' }}
-          DESKTOP_SECRET_SET: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY != '' }}
+          ANDROID_KEYSTORE_SET: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          ANDROID_ALIAS_SET: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          ANDROID_STORE_PASSWORD_SET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          ANDROID_KEY_PASSWORD_SET: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
           version="${GITHUB_REF_NAME%-rc.*}"
@@ -41,8 +43,8 @@ jobs:
           test "$(jq -er .version Program/Computer/SwiftERP/src-tauri/tauri.conf.json)" = "$version"
           grep -Fq "versionName = \"$version\"" Program/Phone/Android/app/build.gradle.kts
           grep -Fq "MARKETING_VERSION = $version;" Program/Phone/iOS/SwiftERP.xcodeproj/project.pbxproj
-          if [[ -z "$SERVER_PUBLIC" || -z "$DESKTOP_PUBLIC" || "$SERVER_SECRET_SET" != true || "$DESKTOP_SECRET_SET" != true ]]; then
-            echo "SwiftERP releases require configured server and desktop update signing."
+          if [[ -z "$SERVER_PUBLIC" || "$SERVER_SECRET_SET" != true || "$ANDROID_KEYSTORE_SET" != true || "$ANDROID_ALIAS_SET" != true || "$ANDROID_STORE_PASSWORD_SET" != true || "$ANDROID_KEY_PASSWORD_SET" != true ]]; then
+            echo "SwiftERP releases require server update signing and Android release signing."
             exit 1
           fi
           candidate=false
@@ -135,7 +137,7 @@ jobs:
           - platform: macos-universal
             runner: xcode-27
             target: universal-apple-darwin
-            bundle: app
+            bundle: dmg
     defaults:
       run:
         shell: bash
@@ -163,9 +165,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BUNDLE: ${{ matrix.bundle }}
-          UPDATE_PUBKEY: ${{ vars.SWIFTERP_DESKTOP_UPDATE_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.SWIFTERP_DESKTOP_UPDATE_PRIVATE_KEY_PASSWORD }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
@@ -181,11 +180,7 @@ jobs:
           import os
           from pathlib import Path
 
-          config = {
-              'version': os.environ['GITHUB_REF_NAME'].removeprefix('v'),
-              'plugins': {'updater': {'pubkey': os.environ['UPDATE_PUBKEY'].strip()}},
-              'bundle': {'createUpdaterArtifacts': True},
-          }
+          config = {'version': os.environ['GITHUB_REF_NAME'].removeprefix('v')}
           Path('ci-tauri.json').write_text(json.dumps(config), encoding='utf-8')
           PY
           npm --prefix Program/Computer/SwiftERP run build -- --config "$PWD/ci-tauri.json" --target "$TARGET" --bundles "$BUNDLE" -- --locked
@@ -201,60 +196,24 @@ jobs:
         run: |
           desktop=Program/Computer/SwiftERP
           bundle_dir="$desktop/src-tauri/target/$TARGET/release/bundle"
-          mkdir -p dist/package dist/candidates
-          cp LICENSE "$desktop/dist/THIRD-PARTY-WEB.md" dist/package/
-          cargo metadata --manifest-path "$desktop/src-tauri/Cargo.toml" --locked --format-version 1 > dist/crates.json
-          python - <<'PY'
-          import json
-          import shutil
-          from pathlib import Path
-
-          metadata = json.loads(Path('dist/crates.json').read_text(encoding='utf-8'))
-          for crate in metadata['packages']:
-              if crate['source'] is None:
-                  continue
-              directory = Path(crate['manifest_path']).parent
-              notices = {
-                  path for path in directory.iterdir()
-                  if path.is_file() and path.name.upper().startswith(
-                      ('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'PATENTS')
-                  )
-              }
-              if crate['license_file']:
-                  notices.add(directory / crate['license_file'])
-              for path in sorted(notices):
-                  target = Path('dist/package/licenses/rust', crate['name'], crate['version'], path.name)
-                  target.parent.mkdir(parents=True, exist_ok=True)
-                  shutil.copyfile(path, target)
-          PY
+          mkdir -p dist/candidates
           case "$BUNDLE" in
             deb) assets=("$bundle_dir"/deb/*.deb) ; extension=deb ;;
             nsis) assets=("$bundle_dir"/nsis/*.exe) ; extension=exe ;;
-            app) assets=("$bundle_dir"/macos/*.app.tar.gz) ; extension=app.tar.gz ;;
+            dmg) assets=("$bundle_dir"/dmg/*.dmg) ; extension=dmg ;;
           esac
-          [[ "${#assets[@]}" == 1 && -s "${assets[0]}.sig" ]]
-          file="SwiftERP-update-$PLATFORM.$extension"
-          cp "${assets[0]}" "dist/candidates/$file"
-          cp "${assets[0]}.sig" "dist/candidates/$file.sig"
-          if [[ "$BUNDLE" == app ]]; then
+          [[ "${#assets[@]}" == 1 && -s "${assets[0]}" ]]
+          if [[ "$BUNDLE" == dmg ]]; then
             app="$bundle_dir/macos/SwiftERP.app"
             executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
             architectures="$(xcrun lipo -archs "$app/Contents/MacOS/$executable")"
             echo "SwiftERP macOS architectures: $architectures"
             [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
-            ditto "$app" dist/package/SwiftERP.app
-            ditto -c -k dist/package "dist/candidates/SwiftERP-desktop-$PLATFORM.zip"
-          else
-            if [[ "$BUNDLE" == deb ]]; then
-              architecture="${PLATFORM#linux-}"
-              test "$(dpkg-deb --field "$bundle_dir"/deb/*.deb Architecture)" = "$architecture"
-              cp "$bundle_dir"/deb/*.deb dist/package/
-            else
-              cp "$bundle_dir"/nsis/*.exe dist/package/
-            fi
-            cd dist/package
-            python -m zipfile -c "../candidates/SwiftERP-desktop-$PLATFORM.zip" ./*
+          elif [[ "$BUNDLE" == deb ]]; then
+            architecture="${PLATFORM#linux-}"
+            test "$(dpkg-deb --field "${assets[0]}" Architecture)" = "$architecture"
           fi
+          cp "${assets[0]}" "dist/candidates/SwiftERP-desktop-$PLATFORM.$extension"
       - uses: actions/upload-artifact@v7
         with:
           name: candidate-desktop-${{ matrix.platform }}
@@ -263,7 +222,7 @@ jobs:
           compression-level: 0
 
   android:
-    name: Android (Release and Debug)
+    name: Android Release
     needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -286,18 +245,21 @@ jobs:
         working-directory: Program/Phone/Android
         env:
           ORG_GRADLE_PROJECT_swifterpUpdateCandidate: ${{ needs.release-inputs.outputs.candidate }}
+          ORG_GRADLE_PROJECT_swifterpReleaseKeystore: ${{ runner.temp }}/swifterp-release.jks
+          ORG_GRADLE_PROJECT_swifterpReleaseKeyAlias: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_swifterpReleaseStorePassword: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_swifterpReleaseKeyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug
-          mkdir -p "$RUNNER_TEMP/android-package" "$RUNNER_TEMP/candidates"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/android-package/SwiftERP-release-unsigned.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/android-package/SwiftERP-debug.apk"
-          cp "$GITHUB_WORKSPACE/LICENSE" "$RUNNER_TEMP/android-package/"
-          cd "$RUNNER_TEMP/android-package"
-          zip -q "$RUNNER_TEMP/candidates/SwiftERP-android.zip" ./*
+          printf '%s' '${{ secrets.ANDROID_KEYSTORE_BASE64 }}' | base64 --decode > "$RUNNER_TEMP/swifterp-release.jks"
+          ./gradlew --no-daemon :app:assembleRelease
+          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          "$apksigner" verify --verbose app/build/outputs/apk/release/app-release.apk
+          mkdir -p "$RUNNER_TEMP/candidates"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/candidates/SwiftERP-android.apk"
       - uses: actions/upload-artifact@v7
         with:
           name: candidate-android
-          path: ${{ runner.temp }}/candidates/SwiftERP-android.zip
+          path: ${{ runner.temp }}/candidates/SwiftERP-android.apk
           if-no-files-found: error
           compression-level: 0
 
@@ -393,5 +355,5 @@ jobs:
         run: |
           published="$(mktemp -d "$RUNNER_TEMP/swifterp-published.XXXXXX")"
           gh release download "$GITHUB_REF_NAME" --dir "$published" \
-            --pattern client-updates.json --pattern desktop-update.json --pattern server-update.json
+            --pattern client-updates.json --pattern server-update.json
           bash Program/Server/SwiftERP-Server/deploy/publish-update-feed.sh "$published"
