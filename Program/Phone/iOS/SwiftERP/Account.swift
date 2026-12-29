@@ -12,6 +12,8 @@ struct SignInReply: Decodable {
     var organizationName: String?
     var timezone: String?
     var pending: Bool?
+    var deviceId, instanceId, organizationId, refreshToken: String?
+    var accessUntil, offlineUntil, serverTime: Int64?
 }
 
 struct PasskeyAvailability: Decodable { let available: Bool }

@@ -64,16 +64,19 @@ func NewHandler(db *sql.DB, origin string, secure bool, options ServerOptions) h
 	a.security = newAccountSecurity(origin, secure, options)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", a.handle(func(w http.ResponseWriter, r *http.Request) error {
-		if err := db.PingContext(r.Context()); err != nil {
+		instance, _, err := syncIdentity(r.Context(), db)
+		if err != nil {
 			return err
 		}
-		send(w, 200, map[string]any{"service": "SwiftERP", "apiVersion": 1, "version": release.Version, "schema": schemaVersion})
+		send(w, 200, map[string]any{"service": "SwiftERP", "apiVersion": 1, "version": release.Version, "schema": schemaVersion, "instanceId": instance, "syncVersion": syncVersion})
 		return nil
 	}))
 	mux.HandleFunc("POST /api/v1/session", a.handle(a.login))
 	mux.HandleFunc("GET /api/v1/session", a.require("", a.currentSession))
 	mux.HandleFunc("DELETE /api/v1/session", a.require("", a.logout))
 	a.accountRoutes(mux, options)
+	a.deviceRoutes(mux)
+	mux.HandleFunc("GET /api/v1/sync", a.require("", a.syncFeed))
 	mux.HandleFunc("GET /api/v1/warehouses", a.require("", a.warehouses))
 	mux.HandleFunc("POST /api/v1/warehouses", a.require("admin", a.saveWarehouse))
 	mux.HandleFunc("PUT /api/v1/warehouses/{id}", a.require("admin", a.saveWarehouse))
@@ -87,6 +90,8 @@ func NewHandler(db *sql.DB, origin string, secure bool, options ServerOptions) h
 	mux.HandleFunc("GET /api/v1/suppliers/{id}/receiving-accounts", a.require("admin", a.receivingAccounts))
 	mux.HandleFunc("POST /api/v1/finance/settlements", a.require("admin", a.postSettlement))
 	mux.HandleFunc("GET /api/v1/finance", a.require("", a.finance))
+	mux.HandleFunc("GET /api/v1/finance/movements", a.require("", a.financialMovements))
+	mux.HandleFunc("GET /api/v1/finance/payments", a.require("", a.financialPayments))
 	mux.HandleFunc("GET /api/v1/finance/receipt-statement", a.require("", a.receiptStatement))
 	mux.HandleFunc("GET /api/v1/documents/{id}/print", a.require("", a.printDocument))
 	mux.HandleFunc("GET /api/v1/documents/{id}/payments", a.require("", a.payments))
@@ -246,7 +251,12 @@ func actor(ctx context.Context, db database, auth authentication) (principal, er
 	var p principal
 	err := db.QueryRowContext(ctx, `SELECT u.id,u.username,u.name,u.role,COALESCE(u.warehouse_id,''),u.active,u.version,
 		o.id,o.name,o.timezone FROM sessions s JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=u.org_id
-		WHERE s.token_hash=? AND s.client=? AND s.expires_at>? AND u.active=1`, auth.token, auth.client(), time.Now().Unix()).Scan(
+		LEFT JOIN device_sessions d ON d.id=s.device_id
+		CROSS JOIN session_policy policy
+		WHERE s.token_hash=? AND s.client=? AND s.expires_at>? AND u.active=1
+		AND (s.device_id IS NULL OR (d.security_version=u.security_version
+		  AND s.issued_at+policy.access_minutes*60>unixepoch()
+		  AND d.renewed_at+policy.idle_days*86400>unixepoch()))`, auth.token, auth.client(), time.Now().Unix()).Scan(
 		&p.User.ID, &p.User.Username, &p.User.Name, &p.User.Role, &p.User.WarehouseID, &p.User.Active, &p.User.Version,
 		&p.OrgID, &p.OrgName, &p.Timezone)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -400,6 +410,9 @@ func (a *app) logout(w http.ResponseWriter, r *http.Request, p principal, auth a
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM device_sessions WHERE id=(SELECT device_id FROM sessions WHERE token_hash=?)", auth.token); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE token_hash=?", auth.token); err != nil {
 		return err
 	}
@@ -485,6 +498,9 @@ func (a *app) write(w http.ResponseWriter, r *http.Request, auth authentication,
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO idempotency_keys VALUES(?,?,?,?,?,?)",
 		p.OrgID, p.User.ID, operation, key, digest, string(encoded)); err != nil {
+		return err
+	}
+	if err := recordSyncCommit(ctx, tx, p.OrgID); err != nil {
 		return err
 	}
 	if err := audit(ctx, tx, p.OrgID, p.User.ID, strings.SplitN(operation, "/", 2)[0], result.ID, requestID(r), "success"); err != nil {

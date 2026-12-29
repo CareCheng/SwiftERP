@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SwiftERP API
-  version: 1.7.0
+  version: 1.12.0
 servers:
   - url: /api/v1
 security:
@@ -19,12 +19,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [service, apiVersion, version, schema]
+                required: [service, apiVersion, version, schema, instanceId, syncVersion]
                 properties:
                   service: { const: SwiftERP }
                   apiVersion: { const: 1 }
                   version: { type: string }
                   schema: { type: integer, minimum: 1 }
+                  instanceId: { $ref: '#/components/schemas/ID' }
+                  syncVersion: { const: 2 }
         default: { $ref: '#/components/responses/Error' }
   /setup:
     get:
@@ -179,6 +181,8 @@ paths:
   /session:
     post:
       operationId: login
+      parameters:
+        - $ref: '#/components/parameters/DeviceSessionHeader'
       security: []
       description: Web 请求须携带受信同源 Origin。应用通过 JSON 接收会话，Web 通过 HttpOnly Cookie 接收会话。
       requestBody:
@@ -215,9 +219,86 @@ paths:
       responses:
         '204': { description: 会话已撤销 }
         default: { $ref: '#/components/responses/Error' }
+  /session/refresh:
+    post:
+      operationId: refreshDeviceSession
+      description: 轮换设备续期凭据。回执丢失时重放同一旧值与下一值。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [deviceId, refreshToken, nextRefreshToken]
+              properties:
+                deviceId: { $ref: '#/components/schemas/ID' }
+                refreshToken: { type: string, pattern: '^[0-9a-f]{64}$', writeOnly: true }
+                nextRefreshToken: { type: string, pattern: '^[0-9a-f]{64}$', writeOnly: true }
+      responses:
+        '200':
+          description: 轮换后的访问凭据及离线期限
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+  /server/session-policy:
+    get:
+      operationId: getSessionPolicy
+      security: [{ WebSession: [] }]
+      responses:
+        '200':
+          description: 当前生效的设备会话策略
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPolicy' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: updateSessionPolicy
+      security: [{ WebSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionPolicyInput' }
+      responses:
+        '200':
+          description: 更新后的策略，无需重启
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPolicy' }
+        default: { $ref: '#/components/responses/Error' }
+  /sync:
+    get:
+      operationId: syncWorkspace
+      security: [{ AppSession: [] }]
+      description: 无 after 时返回一致快照。带 after 与 scope 时返回按提交顺序的增量。
+      parameters:
+        - in: query
+          name: after
+          schema: { type: string }
+        - in: query
+          name: scope
+          schema: { type: string }
+      responses:
+        '200':
+          description: 同步页
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SyncPage' }
+        default: { $ref: '#/components/responses/Error' }
   /session/verify:
     post:
       operationId: completeSecondFactor
+      parameters:
+        - $ref: '#/components/parameters/DeviceSessionHeader'
       description: 使用验证码或恢复码完成第二步。
       security: []
       requestBody:
@@ -397,6 +478,8 @@ paths:
   /passkeys/finish:
     post:
       operationId: completePasskey
+      parameters:
+        - $ref: '#/components/parameters/DeviceSessionHeader'
       description: 提交标准 WebAuthn 凭据 JSON。
       security: [{}, { AppSession: [] }, { WebSession: [] }]
       requestBody:
@@ -450,6 +533,8 @@ paths:
   /passkeys/bridge/result:
     post:
       operationId: redeemAppBrowserPasskey
+      parameters:
+        - $ref: '#/components/parameters/DeviceSessionHeader'
       description: 发起端凭原 verifier 兑换已完成的浏览器验证结果。
       security: [{}, { AppSession: [] }]
       requestBody:
@@ -485,9 +570,10 @@ paths:
       operationId: inventorySummary
       parameters:
         - $ref: '#/components/parameters/Warehouse'
+        - { in: query, name: trendDays, schema: { type: integer, enum: [7, 30], default: 7 } }
       responses:
         '200':
-          description: 当前范围的库存与 7 个业务日过账统计
+          description: 当前库存与应付、业务日趋势与近期过账单据
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Summary' }
@@ -543,6 +629,7 @@ paths:
     get:
       operationId: listProducts
       parameters:
+        - { in: query, name: itemKind, schema: { $ref: '#/components/schemas/ItemKind' } }
         - in: query
           name: barcode
           description: 精确且区分大小写地匹配商品档案中的条码字段
@@ -688,17 +775,73 @@ paths:
   /finance:
     get:
       operationId: getFinanceReport
-      description: 按组织时区统计最长 366 个业务日，默认当天。库存价值和应付余额为当前值。
+      description: 按组织业务日汇总净发生额，期间包含起止日。库存与应付为查询时现值。
       parameters:
         - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/FinancePreset'
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
+        - in: query
+          name: groupBy
+          description: 日最多 366 天，月最多 120 个自然月，年及仅汇总最多 30 个自然年。省略时沿用每日 days。
+          schema: { enum: [day, month, year, total] }
       responses:
         '200':
           description: 查询成功
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/FinanceReport' }
+              schema:
+                $ref: '#/components/schemas/FinanceReport'
+        default: { $ref: '#/components/responses/Error' }
+  /finance/movements:
+    get:
+      operationId: listFinancialMovements
+      description: 按业务日与明细 ID 倒序查询收发。数量按库存变动带符号，金额及出库成本使用与报表相同的冲销口径。
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/FinancePreset'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+        - { in: query, name: type, schema: { enum: [receipt, shipment] }, description: 按原收发方向筛选，包含相应冲销行。 }
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BusinessPeriod'
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/FinancialMovement' } }
+        default: { $ref: '#/components/responses/Error' }
+  /finance/payments:
+    get:
+      operationId: listFinancialPayments
+      description: 按付款业务日与流水 ID 倒序。每行对应一张入库单的付款分摊或冲销，结算单号可重复。
+      parameters:
+        - $ref: '#/components/parameters/Warehouse'
+        - $ref: '#/components/parameters/FinancePreset'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Search'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+        - { in: query, name: supplierId, schema: { $ref: '#/components/schemas/ID' } }
+      responses:
+        '200':
+          description: 查询成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BusinessPeriod'
+                  - $ref: '#/components/schemas/Page'
+                  - properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/FinancialPayment' } }
         default: { $ref: '#/components/responses/Error' }
   /finance/receipt-statement:
     get:
@@ -739,8 +882,13 @@ paths:
   /inventory:
     get:
       operationId: listLots
+      description: 按业务批次展示或按入库来源查询可用库存。所有筛选在分组和分页之前应用。
       parameters:
         - $ref: '#/components/parameters/Warehouse'
+        - { in: query, name: view, schema: { enum: [sources, batches], default: sources } }
+        - { in: query, name: batchId, schema: { $ref: '#/components/schemas/ID' } }
+        - { in: query, name: itemKind, schema: { $ref: '#/components/schemas/ItemKind' } }
+        - { in: query, name: valuation, schema: { enum: [priced, pending] } }
         - in: query
           name: skuId
           schema: { $ref: '#/components/schemas/ID' }
@@ -752,7 +900,7 @@ paths:
         - $ref: '#/components/parameters/Limit'
       responses:
         '200':
-          description: 仍有可用数量的入库批次
+          description: 有可用库存的业务批次或入库来源。领料及出库引用来源行 ID。
           content:
             application/json:
               schema:
@@ -765,6 +913,11 @@ paths:
     get:
       operationId: listDocuments
       parameters:
+        - { in: query, name: register, schema: { enum: [receipt, shipment, production, reversal] } }
+        - { in: query, name: status, schema: { enum: [posted, reversed] } }
+        - { in: query, name: batchId, schema: { $ref: '#/components/schemas/ID' } }
+        - { in: query, name: skuId, description: 与 batchNumber 一起按 SKU 和业务批次号查询, schema: { $ref: '#/components/schemas/ID' } }
+        - { in: query, name: batchNumber, description: 与 skuId 一起使用，batchId 优先, schema: { type: string } }
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
         - in: query
@@ -798,6 +951,10 @@ paths:
       operationId: postDocument
       parameters:
         - $ref: '#/components/parameters/Idempotency'
+        - in: header
+          name: X-SwiftERP-Sync-Cursor
+          description: 提交带 clientDocumentId 的新单时必填，用于识别备份恢复后的历史分支。
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -1005,9 +1162,19 @@ components:
     AppSession: { type: http, scheme: bearer }
     WebSession: { type: apiKey, in: cookie, name: __Host-swifterp_session }
   parameters:
+    DeviceSessionHeader:
+      in: header
+      name: X-SwiftERP-Device-Session
+      description: 应用设为 1 请求可续期设备会话。
+      schema: { type: string, const: '1' }
     ID: { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/ID' } }
     Warehouse: { in: query, name: warehouseId, schema: { $ref: '#/components/schemas/ID' } }
     PaymentID: { in: path, name: payment, required: true, schema: { $ref: '#/components/schemas/ID' } }
+    FinancePreset:
+      in: query
+      name: period
+      description: 组织当天、月初至当天或年初至当天。与显式日期互斥。未指定日期时默认为当天。
+      schema: { enum: [today, month, year] }
     From: { in: query, name: from, schema: { type: string, format: date } }
     To: { in: query, name: to, schema: { type: string, format: date } }
     IfMatch: { in: header, name: If-Match, required: true, schema: { type: string, pattern: '^"[0-9]+"$' } }
@@ -1114,6 +1281,7 @@ components:
           type: { enum: [text, date, switch, select] }
           value: { type: string, maxLength: 600 }
           options: { type: array, maxItems: 20, items: { type: string, maxLength: 96 } }
+          scan: { type: boolean, description: 仅用于文本字段。为 true 时手机 App 在该字段旁提供扫码录入，省略表示关闭。入库行匹配到商品模板字段时采用模板的设置。 }
     Role: { enum: [admin, operator, viewer] }
     Error:
       type: object
@@ -1164,7 +1332,47 @@ components:
         organizationId: { $ref: '#/components/schemas/ID' }
         organizationName: { type: string }
         timezone: { type: string }
-        token: { type: string, description: 仅应用登录返回 }
+        token: { type: string, description: 仅应用登录与续期返回 }
+        refreshToken: { type: string, description: 仅首次设备登录返回 }
+        deviceId: { $ref: '#/components/schemas/ID' }
+        instanceId: { $ref: '#/components/schemas/ID' }
+        accessUntil: { type: integer, description: Unix 秒 }
+        offlineUntil: { type: integer, description: Unix 秒 }
+        serverTime: { type: integer, description: Unix 秒 }
+    SessionPolicyInput:
+      type: object
+      required: [accessMinutes, idleDays, offlineHours]
+      properties:
+        accessMinutes: { type: integer, minimum: 1, maximum: 720 }
+        idleDays: { type: integer, minimum: 1, maximum: 365 }
+        offlineHours: { type: integer, minimum: 1, maximum: 8760, description: 最大为 idleDays × 24 }
+    SessionPolicy:
+      allOf:
+        - $ref: '#/components/schemas/SessionPolicyInput'
+        - type: object
+          required: [version]
+          properties:
+            version: { type: integer, minimum: 1 }
+    SyncPage:
+      type: object
+      required: [instanceId, scope, cursor, serverTime, snapshot, more, records]
+      properties:
+        instanceId: { $ref: '#/components/schemas/ID' }
+        scope: { type: string }
+        cursor: { type: string }
+        serverTime: { type: string, format: date-time }
+        snapshot: { type: boolean }
+        more: { type: boolean }
+        records:
+          type: array
+          items:
+            type: object
+            required: [kind, id, data]
+            properties:
+              kind: { enum: [warehouses, products, suppliers, inventory, documents] }
+              id: { $ref: '#/components/schemas/ID' }
+              warehouseId: { $ref: '#/components/schemas/ID' }
+              data: { type: ['object', 'null'], description: null 表示移除该记录 }
     WarehouseInput:
       type: object
       required: [name]
@@ -1196,6 +1404,9 @@ components:
         code: { type: string, pattern: '^[0-9]{12}$' }
         specification: { type: string }
         barcode: { type: string }
+    ItemKind:
+      type: string
+      enum: [goods, material, finished]
     ProductInput:
       type: object
       required: [name, unit, variants]
@@ -1203,6 +1414,7 @@ components:
       properties:
         name: { type: string, maxLength: 240 }
         unit: { type: string, maxLength: 48 }
+        kind: { $ref: '#/components/schemas/ItemKind', description: 新建缺省为普通商品。更新缺省沿用现值。 }
         productBarcode: { type: string, maxLength: 100, description: 商品通用码，匹配该商品的所有规格。 }
         variants: { type: array, minItems: 1, maxItems: 50, items: { $ref: '#/components/schemas/VariantInput' } }
         customFields: { $ref: '#/components/schemas/CustomFields' }
@@ -1210,13 +1422,14 @@ components:
         serialLabel: { type: string, maxLength: 96, description: 开启入库逐件录码时填写按件码名称，空值按数量入库。 }
     Product:
       type: object
-      required: [id, productId, code, name, unit, specification, barcode, productBarcode, customFields, receiptFields, serialLabel, version]
+      required: [id, productId, code, name, unit, kind, specification, barcode, productBarcode, customFields, receiptFields, serialLabel, version]
       properties:
         id: { $ref: '#/components/schemas/ID' }
         productId: { $ref: '#/components/schemas/ID' }
         code: { type: string, pattern: '^[0-9]{12}$' }
         name: { type: string }
         unit: { type: string }
+        kind: { $ref: '#/components/schemas/ItemKind' }
         specification: { type: string }
         barcode: { type: string }
         productBarcode: { type: string }
@@ -1226,12 +1439,17 @@ components:
         version: { type: integer, minimum: 1 }
     InventoryLot:
       type: object
-      required: [id, warehouseId, warehouse, skuId, code, name, specification, unit, quantity, stockValue, priced, serialLabel, serial, supplierId, supplier, receiptId, receiptNumber, businessDate]
+      required: [id, warehouseId, warehouse, skuId, batchId, batchNumber, itemKind, sourceCount, receiptCount, code, name, specification, unit, quantity, stockValue, priced, serialLabel, serial, supplierId, supplier, receiptId, receiptNumber, businessDate]
       properties:
-        id: { $ref: '#/components/schemas/ID' }
+        id: { type: string, maxLength: 64, description: 来源行为入库单明细 ID。批次视图为业务批次 ID 与仓库 ID 的拼接。 }
         warehouseId: { $ref: '#/components/schemas/ID' }
         warehouse: { type: string }
         skuId: { $ref: '#/components/schemas/ID' }
+        batchId: { $ref: '#/components/schemas/ID' }
+        batchNumber: { type: string }
+        itemKind: { $ref: '#/components/schemas/ItemKind' }
+        sourceCount: { type: integer, minimum: 1 }
+        receiptCount: { type: integer, minimum: 1 }
         code: { type: string, pattern: '^[0-9]{12}$' }
         name: { type: string }
         specification: { type: string }
@@ -1243,20 +1461,32 @@ components:
         serial: { type: string }
         supplierId: { $ref: '#/components/schemas/TextID' }
         supplier: { type: string }
-        receiptId: { $ref: '#/components/schemas/ID' }
-        receiptNumber: { type: string }
+        receiptId: { $ref: '#/components/schemas/TextID' }
+        receiptNumber: { type: string, description: 多张入库单的汇总行由来源明细提供具体单号。 }
+        productionIssueId: { $ref: '#/components/schemas/ID' }
+        productionIssueNumber: { type: string }
+        barcode: { type: string }
+        productBarcode: { type: string }
         businessDate: { type: string, format: date }
     Posting:
       type: object
       required: [type, warehouseId, lines]
       additionalProperties: false
+      dependentRequired:
+        clientDocumentId: [number, businessDate, clientRecordedAt]
+        number: [clientDocumentId]
+        clientRecordedAt: [clientDocumentId]
       properties:
+        clientDocumentId: { type: string, format: uuid }
+        number: { type: string, pattern: '^(RK|CK)(-[0-9A-HJKMNP-TV-Z]{4}){4}$' }
+        clientRecordedAt: { type: string, format: date-time }
         type: { enum: [receipt, shipment] }
         warehouseId: { $ref: '#/components/schemas/ID' }
         note: { type: string, maxLength: 600 }
         supplierId: { $ref: '#/components/schemas/TextID' }
         businessDate: { $ref: '#/components/schemas/DateOrEmpty' }
         dueDate: { $ref: '#/components/schemas/DateOrEmpty' }
+        production: { $ref: '#/components/schemas/ProductionPosting' }
         lines:
           type: array
           minItems: 1
@@ -1264,8 +1494,25 @@ components:
           items: { $ref: '#/components/schemas/PostingLine' }
       allOf:
         - if: { properties: { type: { const: receipt } } }
-          then: { properties: { lines: { items: { required: [skuId] } } } }
-          else: { properties: { lines: { items: { required: [sourceLineId] } } } }
+          then: { properties: { lines: { items: { required: [skuId] } }, production: { required: [issueId] } } }
+          else: { properties: { lines: { items: { required: [sourceLineId] } }, production: { required: [outputSkuId] } } }
+    ProductionPosting:
+      oneOf:
+        - type: object
+          required: [outputSkuId]
+          additionalProperties: false
+          properties:
+            outputSkuId: { $ref: '#/components/schemas/ID', description: 生产单的预期成品 SKU。 }
+        - type: object
+          required: [issueId]
+          additionalProperties: false
+          properties:
+            issueId:
+              description: 生产领料的服务端单据 ID 或原生客户端生成的单据 UUID。
+              anyOf:
+                - $ref: '#/components/schemas/ID'
+                - { type: string, format: uuid }
+            processingCost: { $ref: '#/components/schemas/PriceInput', description: 整张完工单的加工费。缺省为零。 }
     PostingLine:
       type: object
       required: [quantity]
@@ -1276,16 +1523,20 @@ components:
       properties:
         skuId: { $ref: '#/components/schemas/ID' }
         sourceLineId: { $ref: '#/components/schemas/ID' }
+        batchNumber: { type: string, maxLength: 100, description: 入库明细上的业务批次号。留空时由服务端生成。 }
         serial: { type: string, maxLength: 120, description: 按件商品入库必填且数量为 1。出库从来源批次读取按件码。 }
         quantity: { type: string, pattern: '^[0-9]{1,10}(\.[0-9]{1,3})?$' }
         unitPrice: { $ref: '#/components/schemas/PriceInput' }
         customFields: { $ref: '#/components/schemas/CustomFields' }
     Document:
       type: object
-      required: [id, number, type, warehouseId, warehouse, note, businessDate, postedAt, actor, reversesId, reversedById, supplierId, supplier, dueDate, amount, paid, outstanding, currency, version, lines]
+      required: [id, number, postingSequence, type, warehouseId, warehouse, note, businessDate, postedAt, actor, reversesId, reversedById, supplierId, supplier, dueDate, amount, paid, outstanding, currency, version, lines]
       properties:
         id: { $ref: '#/components/schemas/ID' }
         number: { type: string }
+        postingSequence: { type: integer, minimum: 1 }
+        clientDocumentId: { type: string, format: uuid }
+        clientRecordedAt: { type: string, format: date-time }
         type: { enum: [receipt, shipment, reversal] }
         warehouseId: { $ref: '#/components/schemas/ID' }
         warehouse: { type: string }
@@ -1316,9 +1567,17 @@ components:
               number: { type: string }
               businessDate: { type: string, format: date }
               reversed: { type: boolean }
+        productionOutputSkuId: { $ref: '#/components/schemas/ID' }
+        productionItem: { $ref: '#/components/schemas/Product', description: 生产领料详情中返回成品档案。 }
+        productionIssueId: { $ref: '#/components/schemas/ID' }
+        productionIssueNumber: { type: string }
+        productionReceiptId: { $ref: '#/components/schemas/ID' }
+        productionReceiptNumber: { type: string }
+        productionCost: { $ref: '#/components/schemas/Money', description: 材料全部计价后返回的成品总成本。 }
+        processingCost: { $ref: '#/components/schemas/Money' }
     DocumentLine:
       type: object
-      required: [id, skuId, code, name, unit, quantity, balanceAfter, unitPrice, amount, stockValueChange, costKnown, customFields, serialLabel, serial, sourceLineId, sourceDocumentId, sourceNumber, sourceSupplier, reversesLineId]
+      required: [id, skuId, code, name, unit, quantity, balanceAfter, unitPrice, amount, stockValueChange, costKnown, customFields, serialLabel, serial, sourceLineId, sourceDocumentId, sourceNumber, batchNumber, sourceSupplier, reversesLineId]
       properties:
         id: { $ref: '#/components/schemas/ID' }
         skuId: { $ref: '#/components/schemas/ID' }
@@ -1337,6 +1596,8 @@ components:
         sourceLineId: { $ref: '#/components/schemas/TextID' }
         sourceDocumentId: { $ref: '#/components/schemas/TextID' }
         sourceNumber: { type: string }
+        batchId: { $ref: '#/components/schemas/ID' }
+        batchNumber: { type: string }
         sourceSupplier: { type: string }
         reversesLineId: { $ref: '#/components/schemas/TextID' }
     AmendmentInput:
@@ -1498,9 +1759,9 @@ components:
       properties:
         title: { type: string }
         html: { type: string }
-    FinanceReport:
+    BusinessPeriod:
       type: object
-      required: [currency, from, to, today, timezone, updatedAt, stockValue, unpricedBalances, outstanding, days, totals]
+      required: [currency, from, to, today, timezone, updatedAt]
       properties:
         currency: { const: CNY }
         from: { type: string, format: date }
@@ -1508,11 +1769,69 @@ components:
         today: { type: string, format: date }
         timezone: { type: string }
         updatedAt: { type: string, format: date-time }
+    CurrentBalances:
+      type: object
+      required: [stockValue, stocked, unpricedBalances, outstanding, outstandingDocuments]
+      properties:
         stockValue: { $ref: '#/components/schemas/Money' }
+        stocked: { type: integer, minimum: 0 }
         unpricedBalances: { type: integer, minimum: 0 }
         outstanding: { $ref: '#/components/schemas/Money' }
-        totals: { $ref: '#/components/schemas/FinancialDay' }
-        days: { type: array, items: { $ref: '#/components/schemas/FinancialDay' } }
+        outstandingDocuments: { type: integer, minimum: 0 }
+    FinanceReport:
+      allOf:
+        - $ref: '#/components/schemas/BusinessPeriod'
+        - $ref: '#/components/schemas/CurrentBalances'
+        - type: object
+          required: [totals]
+          properties:
+            totals: { $ref: '#/components/schemas/FinancialDay' }
+            days: { type: array, items: { $ref: '#/components/schemas/FinancialDay' }, description: 省略 groupBy 时返回。 }
+            periods: { type: array, items: { $ref: '#/components/schemas/FinancialBucket' }, description: 按日、月、年时返回。 }
+    FinancialBucket:
+      allOf:
+        - $ref: '#/components/schemas/FinancialDay'
+        - type: object
+          required: [from, to]
+          properties:
+            from: { type: string, format: date, description: 本期在查询范围内的首日，与 date 相同。 }
+            to: { type: string, format: date, description: 本期在查询范围内的末日。 }
+    FinancialMovement:
+      type: object
+      required: [id, documentId, number, type, status, businessDate, warehouse, supplier, name, code, unit, serial, quantity, unitPrice, amount, shipmentCost]
+      properties:
+        id: { $ref: '#/components/schemas/TextID' }
+        documentId: { $ref: '#/components/schemas/TextID' }
+        number: { type: string }
+        type: { enum: [receipt, shipment] }
+        purpose: { enum: [production_issue, production_output] }
+        status: { enum: [posted, reversed, reversal] }
+        businessDate: { type: string, format: date }
+        warehouse: { type: string }
+        supplier: { type: string }
+        name: { type: string }
+        code: { type: string }
+        unit: { type: string }
+        serial: { type: string }
+        quantity: { $ref: '#/components/schemas/Quantity' }
+        unitPrice: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        amount: { $ref: '#/components/schemas/MoneyOrEmpty' }
+        shipmentCost: { $ref: '#/components/schemas/MoneyOrEmpty' }
+    FinancialPayment:
+      type: object
+      required: [id, documentId, number, settlementNumber, businessDate, supplier, warehouse, method, reference, amount, status]
+      properties:
+        id: { $ref: '#/components/schemas/TextID' }
+        documentId: { $ref: '#/components/schemas/TextID' }
+        number: { type: string }
+        settlementNumber: { type: string }
+        businessDate: { type: string, format: date }
+        supplier: { type: string }
+        warehouse: { type: string }
+        method: { enum: [bank, wechat, alipay, unionpay, cash, other] }
+        reference: { type: string }
+        amount: { $ref: '#/components/schemas/Money' }
+        status: { enum: [posted, reversed, reversal] }
     FinancialDay:
       type: object
       required: [date, receipts, shipments, shipmentCost, grossProfit, payments, unpricedReceipts, incompleteShipments]
@@ -1537,22 +1856,44 @@ components:
         outcome: { enum: [success, denied] }
         occurredAt: { type: string, format: date-time }
     Summary:
-      type: object
-      required: [products, warehouses, stocked, today, updatedAt, activity]
-      properties:
-        products: { type: integer, minimum: 0 }
-        warehouses: { type: integer, minimum: 0 }
-        stocked: { type: integer, minimum: 0 }
-        today: { type: integer, minimum: 0 }
-        updatedAt: { type: string, format: date-time }
-        activity:
-          type: array
-          minItems: 7
-          maxItems: 7
-          items:
-            type: object
-            required: [date, receipts, shipments]
-            properties:
-              date: { type: string, format: date }
-              receipts: { type: integer, minimum: 0 }
-              shipments: { type: integer, minimum: 0 }
+      allOf:
+        - $ref: '#/components/schemas/CurrentBalances'
+        - type: object
+          required: [products, warehouses, today, businessDate, currency, updatedAt, activity, recent]
+          properties:
+            products: { type: integer, minimum: 0, description: 组织内 SKU 数。 }
+            warehouses: { type: integer, minimum: 0 }
+            today: { type: integer, minimum: 0, description: 当天过账单据数，含冲销。 }
+            businessDate: { type: string, format: date }
+            currency: { const: CNY }
+            updatedAt: { type: string, format: date-time }
+            activity:
+              type: array
+              minItems: 7
+              maxItems: 30
+              items:
+                type: object
+                required: [date, receipts, shipments, reversals, receiptAmount, shipmentAmount, paymentAmount]
+                properties:
+                  date: { type: string, format: date }
+                  receipts: { type: integer, minimum: 0 }
+                  shipments: { type: integer, minimum: 0 }
+                  reversals: { type: integer, minimum: 0 }
+                  receiptAmount: { $ref: '#/components/schemas/Money' }
+                  shipmentAmount: { $ref: '#/components/schemas/Money' }
+                  paymentAmount: { $ref: '#/components/schemas/Money' }
+            recent:
+              type: array
+              maxItems: 6
+              items:
+                type: object
+                required: [id, number, type, businessDate, warehouse, supplier, amount, reversed]
+                properties:
+                  id: { $ref: '#/components/schemas/TextID' }
+                  number: { type: string }
+                  type: { enum: [receipt, shipment, reversal] }
+                  businessDate: { type: string, format: date }
+                  warehouse: { type: string }
+                  supplier: { type: string }
+                  amount: { $ref: '#/components/schemas/MoneyOrEmpty' }
+                  reversed: { type: boolean }

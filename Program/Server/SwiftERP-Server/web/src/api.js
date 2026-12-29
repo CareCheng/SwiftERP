@@ -30,7 +30,15 @@ export function newRequestKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(20)), value => value.toString(16).padStart(2, '0')).join('')
 }
 
-export async function api(path, { method = 'GET', body, key, version, timeout = 15_000 } = {}) {
+export function newDocumentId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
+export async function api(path, { method = 'GET', body, key, version, timeout = 15_000, draftId, draft } = {}) {
   const headers = {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (key) headers['Idempotency-Key'] = key
@@ -39,7 +47,7 @@ export async function api(path, { method = 'GET', body, key, version, timeout = 
   try {
     if (desktop) {
       const response = await bridge('api_request', {
-        request: { path, method, body: body ?? null, key: key ?? null, version: version ?? null },
+        request: { path, method, body: body ?? null, key: key ?? null, version: version ?? null, draft_id: draftId ?? null, draft: draft ?? null },
       })
       status = response.status
       result = response.body
@@ -73,4 +81,8 @@ export function listPath(path, { cursor = '', query = '', warehouse = '', limit 
 export async function printDocument() {
   if (desktop) await bridge('print_document')
   else window.print()
+}
+
+export function workspaceAction(action, id, draft) {
+  return bridge('workspace_action', { action, id: id ?? null, draft: draft ?? null })
 }

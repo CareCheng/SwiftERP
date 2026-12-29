@@ -1,4 +1,6 @@
 import SwiftUI
+import BackgroundTasks
+import LocalAuthentication
 import UIKit
 
 @main
@@ -6,11 +8,25 @@ struct SwiftERPApp: App {
     @State private var api = SwiftAPI()
     @State private var updates = AppUpdates()
     @Environment(\.scenePhase) private var scenePhase
+    private let syncTask = "com.swifterp.ios.sync"
 
     var body: some Scene {
         WindowGroup {
             RootView(api: api)
                 .environment(updates)
+                .task(id: scenePhase) {
+                    if scenePhase == .background {
+                        let request = BGAppRefreshTaskRequest(identifier: syncTask)
+                        request.earliestBeginDate = Date().addingTimeInterval(15 * 60)
+                        try? BGTaskScheduler.shared.submit(request)
+                    }
+                    guard scenePhase == .active else { return }
+                    await api.restore()
+                    while !Task.isCancelled {
+                        await api.synchronize()
+                        try? await Task.sleep(for: .seconds(api.sync.online ? 15 : 25))
+                    }
+                }
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
                     while !Task.isCancelled {
@@ -18,6 +34,10 @@ struct SwiftERPApp: App {
                         try? await Task.sleep(for: .seconds(6 * 60 * 60))
                     }
                 }
+        }
+        .backgroundTask(.appRefresh(syncTask)) {
+            await api.restore()
+            await api.synchronize()
         }
     }
 }
@@ -202,6 +222,7 @@ struct SwiftSheet<Content: View>: View {
     var locked = false
     var width: CGFloat = 480
     var scrolls = true
+    var page = false
     let close: () -> Void
     var primaryTitle: String? = nil
     var primaryDisabled = false
@@ -222,9 +243,9 @@ struct SwiftSheet<Content: View>: View {
                 Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(action: close) {
-                    Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(.rect).accessibilityHidden(true)
+                    Image(systemName: page ? "chevron.left" : "xmark").frame(width: 44, height: 44).contentShape(.rect).accessibilityHidden(true)
                 }
-                .accessibilityLabel("关闭").buttonStyle(.plain).disabled(locked)
+                .accessibilityLabel(page ? "返回" : "关闭").buttonStyle(.plain).disabled(locked)
             }
             .padding(.leading, 16).padding(.trailing, 5).padding(.vertical, 4)
             .modifier(GlassBar()).frame(maxWidth: width).padding(.horizontal, 12).padding(.vertical, 9)
@@ -252,7 +273,8 @@ struct SwiftSheet<Content: View>: View {
             }
         }
         .background {
-            if #unavailable(iOS 26.0) { Palette.canvas }
+            if page { Palette.canvas }
+            else if #unavailable(iOS 26.0) { Palette.canvas }
         }
         .interactiveDismissDisabled()
         .presentationDragIndicator(.hidden)
@@ -447,7 +469,19 @@ struct Gateway: View {
                     if configuring {
                         Text("输入管理员提供的服务端地址。").font(.subheadline).foregroundStyle(.secondary)
                     }
-                    ErrorMessage(message: error)
+                    ErrorMessage(message: error ?? api.restoreMessage)
+                    if api.unlockRequired && !configuring {
+                        Button("解锁离线工作区") {
+                            Task {
+                                do {
+                                    let context = LAContext()
+                                    if try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "访问 SwiftERP 离线工作区") {
+                                        await api.restore(offlineUnlocked: true)
+                                    }
+                                } catch { self.error = error.localizedDescription }
+                            }
+                        }.buttonStyle(SwiftAction())
+                    }
                     Group {
                         if configuring {
                             SwiftField(label: "服务端地址", value: $address, keyboard: .URL)

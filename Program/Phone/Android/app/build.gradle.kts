@@ -35,7 +35,7 @@ android {
         applicationId = "com.swifterp.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
+        versionCode = 6
         versionName = "0.1.2"
         buildConfigField("boolean", "UPDATE_CANDIDATE",
             providers.gradleProperty("swifterpUpdateCandidate").orElse("false").get().toBooleanStrict().toString())

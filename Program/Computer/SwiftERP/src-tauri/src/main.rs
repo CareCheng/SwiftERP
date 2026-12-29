@@ -2,23 +2,39 @@
 
 mod passkey;
 mod updates;
+mod workspace;
 
 use reqwest::{Client, Method, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Mutex, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 use tauri::{Manager, State};
+use tokio::sync::Mutex;
 use url::{Host, Url};
+use workspace::{DeviceGrant, Request, Store, exchange};
 
 struct Connection {
     origin: Option<Url>,
     token: Option<String>,
-    revision: u64,
+    grant: Option<DeviceGrant>,
+    access_until: i64,
+    store: Store,
+    online: bool,
 }
 struct App {
     configuration: PathBuf,
     connection: Mutex<Connection>,
     client: Client,
+}
+
+fn validate_health(body: &Value) -> Result<(), String> {
+    if body["service"] != "SwiftERP" || body["apiVersion"] != 1 {
+        return Err("该地址未运行兼容的 SwiftERP 服务".into());
+    }
+    if body["syncVersion"].as_u64().unwrap_or(0) < 2 {
+        return Err("请先升级 SwiftERP 服务端以使用批次与生产作业".into());
+    }
+    Ok(())
 }
 
 fn address(raw: &str) -> Result<Url, String> {
@@ -46,13 +62,14 @@ fn connectivity_error(_: reqwest::Error) -> String {
 }
 
 #[tauri::command]
-fn configured_address(app: State<'_, App>) -> Option<String> {
-    app.connection
+async fn configured_address(app: State<'_, App>) -> Result<Option<String>, String> {
+    Ok(app
+        .connection
         .lock()
-        .unwrap()
+        .await
         .origin
         .as_ref()
-        .map(|url| url.origin().ascii_serialization())
+        .map(|url| url.origin().ascii_serialization()))
 }
 
 #[tauri::command]
@@ -71,11 +88,9 @@ async fn configure_server(app: State<'_, App>, address: String) -> Result<String
         return Err("无法验证 SwiftERP 服务".into());
     }
     let body: Value = response.json().await.map_err(connectivity_error)?;
-    if body["service"] != "SwiftERP" || body["apiVersion"] != 1 {
-        return Err("该地址未运行兼容的 SwiftERP 服务".into());
-    }
+    validate_health(&body)?;
     let canonical = origin.origin().ascii_serialization();
-    let mut connection = app.connection.lock().unwrap();
+    let mut connection = app.connection.lock().await;
     if connection.origin.as_ref() == Some(&origin) {
         return Ok(canonical);
     }
@@ -83,8 +98,7 @@ async fn configure_server(app: State<'_, App>, address: String) -> Result<String
     fs::write(&temporary, &canonical).map_err(|_| "无法保存服务端地址")?;
     fs::rename(&temporary, &app.configuration).map_err(|_| "无法保存服务端地址")?;
     connection.origin = Some(origin);
-    connection.token = None;
-    connection.revision += 1;
+    connection.clear();
     Ok(canonical)
 }
 
@@ -95,12 +109,23 @@ struct ApiRequest {
     body: Option<Value>,
     key: Option<String>,
     version: Option<u32>,
+    draft_id: Option<String>,
+    draft: Option<Value>,
 }
 
 #[derive(Serialize)]
 struct ApiResponse {
     status: u16,
     body: Value,
+}
+
+impl ApiResponse {
+    fn unauthorized() -> Self {
+        Self {
+            status: 401,
+            body: json!({ "message": "请登录后继续" }),
+        }
+    }
 }
 
 fn valid_route(method: &Method, path: &str) -> bool {
@@ -130,7 +155,14 @@ fn valid_route(method: &Method, path: &str) -> bool {
         | ("POST", ["", "passkeys", "start" | "finish" | "bridge"])
         | ("POST", ["", "passkeys", "bridge", "result"])
         | ("DELETE", ["", "session"])
-        | ("GET", ["", "finance", "receipt-statement"])
+        | (
+            "GET",
+            [
+                "",
+                "finance",
+                "receipt-statement" | "movements" | "payments",
+            ],
+        )
         | ("POST", ["", "finance", "settlements"]) => true,
         ("GET", ["", "documents" | "products", id])
         | ("GET", ["", "suppliers", id, "receiving-accounts"])
@@ -156,7 +188,7 @@ fn valid_route(method: &Method, path: &str) -> bool {
 async fn api_request(
     app: State<'_, App>,
     window: tauri::WebviewWindow,
-    request: ApiRequest,
+    mut request: ApiRequest,
 ) -> Result<ApiResponse, String> {
     let method = Method::from_bytes(request.method.as_bytes()).map_err(|_| "请求方法无效")?;
     let (path, query) = request
@@ -174,67 +206,173 @@ async fn api_request(
         );
     let public =
         session_result || matches!(path, "/passkeys" | "/passkeys/start" | "/passkeys/bridge");
-    let logout = method == Method::DELETE && path == "/session";
-    let (mut url, token, revision) = {
-        let connection = app.connection.lock().unwrap();
-        let origin = connection.origin.clone().ok_or("请先配置服务端")?;
-        (origin, connection.token.clone(), connection.revision)
-    };
-    if !public && token.is_none() {
+    let mut connection = app.connection.lock().await;
+    let origin = connection.origin.clone().ok_or("请先配置服务端")?;
+    if method == Method::GET && path == "/session" {
+        return connection.restore(&app.client).await;
+    }
+    if login {
+        request
+            .body
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .ok_or("登录请求无效")?
+            .insert("client".into(), json!("app"));
+    }
+    if method == Method::POST
+        && path == "/documents"
+        && let Some(grant) = connection.grant.clone()
+    {
+        if !grant.offline() && connection.token.is_none() {
+            return Ok(ApiResponse::unauthorized());
+        }
+        let draft_id = request
+            .draft_id
+            .as_deref()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .ok_or("本机单据标识无效")?;
+        let workspace = grant.workspace();
+        let number = connection.store.enqueue(
+            &workspace,
+            draft_id,
+            request.body.ok_or("单据内容不能为空")?,
+            &request.draft.unwrap_or(Value::Null),
+        )?;
+        if connection.synchronize(&app.client).await.is_err() {
+            connection.online = false;
+        }
+        let posted = connection
+            .store
+            .items(&workspace, "documents")?
+            .into_iter()
+            .find(|item| item["clientDocumentId"] == draft_id);
+        let issue = connection
+            .store
+            .orders(&workspace)?
+            .into_iter()
+            .find(|order| order.id == draft_id)
+            .map(|order| order.note)
+            .unwrap_or_default();
         return Ok(ApiResponse {
-            status: 401,
-            body: json!({ "message": "请登录后继续" }),
+            status: 201,
+            body: posted.unwrap_or_else(
+                || json!({"id":draft_id,"number":number,"pending":true,"issue":issue}),
+            ),
         });
     }
-    url.set_path(&format!("/api/v1{path}"));
-    url.set_query(query);
-    let mut builder = app.client.request(method, url);
-    if let Some(ref token) = token {
-        builder = builder.bearer_auth(token);
-    }
-    if let Some(key) = request.key {
-        builder = builder.header("Idempotency-Key", key);
-    }
-    if let Some(version) = request.version {
-        builder = builder.header("If-Match", format!("\"{version}\""));
-    }
-    if let Some(mut body) = request.body {
-        if login {
-            body.as_object_mut()
-                .ok_or("登录请求无效")?
-                .insert("client".into(), json!("app"));
-        }
-        builder = builder.json(&body);
-    }
-    let response = builder.send().await.map_err(connectivity_error)?;
-    let status = response.status().as_u16();
-    let mut body = if status == 204 {
-        Value::Null
-    } else {
-        response.json().await.map_err(connectivity_error)?
+    let wire = Request {
+        method: method.clone(),
+        path,
+        query,
+        body: request.body.as_ref(),
+        key: request.key.as_deref(),
+        version: request.version,
+        cursor: None,
     };
-    let mut connection = app.connection.lock().unwrap();
-    if connection.revision != revision || connection.token != token {
-        return Err("当前会话已切换，请重新打开页面".into());
+    let mut response = if public {
+        exchange(&app.client, &origin, connection.token.as_deref(), &wire).await?
+    } else {
+        let result = connection.network(&app.client, &wire).await;
+        if method == Method::DELETE && path == "/session" {
+            if result
+                .as_ref()
+                .is_ok_and(|response| ![204, 401].contains(&response.status))
+            {
+                return result;
+            }
+            if connection.grant.is_some() {
+                DeviceGrant::clear(&origin.origin().ascii_serialization())?;
+            }
+            connection.clear();
+            return Ok(ApiResponse {
+                status: 204,
+                body: Value::Null,
+            });
+        }
+        match result {
+            Ok(response) if method != Method::GET || !(502..=504).contains(&response.status) => {
+                response
+            }
+            other => {
+                if method == Method::GET
+                    && let Some(grant) = &connection.grant
+                {
+                    if !grant.offline() {
+                        connection.clear();
+                        return Ok(ApiResponse::unauthorized());
+                    }
+                    if let Some(body) = connection.store.cached(grant, path, query)? {
+                        return Ok(ApiResponse { status: 200, body });
+                    }
+                }
+                other?
+            }
+        }
+    };
+    if session_result && response.status == 200 && response.body.get("token").is_some() {
+        connection.accept(&mut response.body)?;
     }
-    if logout || (status == 401 && !public) {
-        connection.token = None;
-        connection.revision += 1;
-    }
-    if session_result && status == 200 {
-        let next = body
-            .as_object_mut()
-            .and_then(|object| object.remove("token"));
-        let token = next
-            .and_then(|value| value.as_str().filter(|s| s.len() == 64).map(str::to_owned))
-            .ok_or("服务端会话无效")?;
-        connection.token = Some(token);
-        connection.revision += 1;
-    }
-    if path == "/passkeys/bridge/result" && matches!(status, 200 | 204) {
+    if path == "/passkeys/bridge/result" && matches!(response.status, 200 | 204) {
         let _ = window.set_focus();
     }
-    Ok(ApiResponse { status, body })
+    Ok(response)
+}
+
+#[tauri::command]
+async fn workspace_action(
+    app: State<'_, App>,
+    action: String,
+    id: Option<String>,
+    draft: Option<Value>,
+) -> Result<Value, String> {
+    let mut connection = app.connection.lock().await;
+    let mut error = String::new();
+    match action.as_str() {
+        "sync" => {
+            if let Err(issue) = connection.synchronize(&app.client).await {
+                connection.online = false;
+                if connection
+                    .grant
+                    .as_ref()
+                    .is_some_and(|grant| !grant.offline())
+                {
+                    connection.clear();
+                }
+                error = issue;
+            }
+        }
+        "save" | "discard" => {
+            if let Some(grant) = &connection.grant {
+                let id = id
+                    .as_deref()
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                    .ok_or("本机单据标识无效")?;
+                if action == "save" {
+                    connection.store.save_draft(
+                        &grant.workspace(),
+                        id,
+                        &draft.ok_or("草稿内容不能为空")?,
+                    )?;
+                } else {
+                    connection.store.discard(&grant.workspace(), id)?;
+                }
+            }
+        }
+        "status" => {}
+        _ => return Err("同步操作无效".into()),
+    }
+    let (cursor, time, orders) = match &connection.grant {
+        Some(grant) => {
+            let (cursor, _, time) = connection.store.checkpoint(&grant.workspace())?;
+            (cursor, time, connection.store.orders(&grant.workspace())?)
+        }
+        None => (String::new(), String::new(), Vec::new()),
+    };
+    Ok(json!({
+        "online": connection.online, "time": time, "cursor": cursor, "orders": orders, "issue": error,
+        "signedIn": connection.token.is_some() || connection.grant.is_some(),
+        "user": connection.grant.as_ref().map(|grant| &grant.profile["user"]),
+    }))
 }
 
 #[tauri::command]
@@ -251,6 +389,13 @@ fn main() {
         .setup(|app| {
             let directory = app.path().app_config_dir()?;
             fs::create_dir_all(&directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            }
+            let store = Store::open(&directory.join("workspaces.sqlite3"))
+                .map_err(std::io::Error::other)?;
             let configuration = directory.join("server-url");
             let origin = fs::read_to_string(&configuration)
                 .ok()
@@ -264,7 +409,10 @@ fn main() {
                 connection: Mutex::new(Connection {
                     origin,
                     token: None,
-                    revision: 0,
+                    grant: None,
+                    access_until: 0,
+                    store,
+                    online: false,
                 }),
                 client,
             });
@@ -274,6 +422,7 @@ fn main() {
             configured_address,
             configure_server,
             api_request,
+            workspace_action,
             print_document,
             updates::desktop_update_check,
             passkey::native_passkey_available,
@@ -307,6 +456,10 @@ mod tests {
         assert!(!valid_route(&Method::POST, "/clock"));
         assert!(valid_route(&Method::GET, "/finance/receipt-statement"));
         assert!(!valid_route(&Method::POST, "/finance/receipt-statement"));
+        for ledger in ["/finance/movements", "/finance/payments"] {
+            assert!(valid_route(&Method::GET, ledger));
+            assert!(!valid_route(&Method::POST, ledger));
+        }
         assert!(valid_route(&Method::POST, "/finance/settlements"));
         assert!(!valid_route(&Method::GET, "/finance/settlements"));
         let id = "abcdef0123456789abcdef0123456789";

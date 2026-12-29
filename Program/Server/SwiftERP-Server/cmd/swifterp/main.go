@@ -99,10 +99,26 @@ func run(args []string) error {
 			return errors.New("迁移须指定隔离数据库路径及来源结构")
 		}
 		return dbupgrade.Migrate(context.Background(), *dbPath, *from)
+	case "sync-reset":
+		if err := parse(flags, args); err != nil {
+			return err
+		}
+		if *dbPath == "" {
+			return errors.New("同步历史重置须指定已恢复的数据库路径")
+		}
+		if _, err := os.Stat(*dbPath); err != nil {
+			return err
+		}
+		db, err := erp.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		return erp.ResetSyncHistory(context.Background(), db)
 	case "serve":
 		return serve(flags, args, anchor)
 	default:
-		return fmt.Errorf("未知命令 %q，支持 serve、init、recover", command)
+		return fmt.Errorf("未知命令 %q，支持 serve、init、recover、migrate、sync-reset", command)
 	}
 }
 

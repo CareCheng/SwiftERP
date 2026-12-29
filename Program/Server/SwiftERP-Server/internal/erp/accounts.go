@@ -62,6 +62,9 @@ func sessionResponse(w http.ResponseWriter, a *app, p principal, token, client s
 }
 
 func (a *app) finishLogin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID, client, action string) error {
+	if client == "app" && r.Header.Get(deviceSessionHeader) == "1" {
+		return a.startDeviceSession(w, r, tx, userID, action)
+	}
 	ctx := r.Context()
 	token := randomToken()
 	auth := authentication{token: tokenDigest(token), browser: client == "web"}
@@ -481,6 +484,14 @@ func (a *app) updateAccount(w http.ResponseWriter, r *http.Request, p principal,
 }
 
 func revokeOtherSessions(ctx context.Context, tx *sql.Tx, userID string, auth authentication) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_sessions WHERE user_id=? AND
+		id IS NOT (SELECT device_id FROM sessions WHERE token_hash=?)`, userID, auth.token); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE device_sessions SET security_version=(SELECT security_version FROM users WHERE id=?)
+		WHERE id=(SELECT device_id FROM sessions WHERE token_hash=?)`, userID, auth.token); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id=? AND token_hash<>?", userID, auth.token)
 	return err
 }

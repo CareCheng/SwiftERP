@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
-internal enum class WorkspaceGlyph { Grid, Stock, Document, Catalog, Profile, Chart, Scan, Server, Chevron, Shield, Menu, Plus, Calendar, Receive, Ship, Filter, Close, Flashlight, Bell }
+internal enum class WorkspaceGlyph { Grid, Stock, Document, Catalog, Profile, Chart, Scan, Server, Chevron, Shield, Menu, Plus, Calendar, Receive, Ship, Filter, Close, Flashlight, Bell, Wallet, Reverse, Layers, Alert, Transfer }
 
 @Composable
 internal fun WorkspaceIcon(glyph: WorkspaceGlyph, color: Color) {
@@ -31,6 +31,30 @@ internal fun WorkspaceIcon(glyph: WorkspaceGlyph, color: Color) {
                     topLeft = point(5, 5), size = Size(14 * unit, 14 * unit), style = Stroke(stroke))
                 line(5, 14, 5, 17); line(5, 17, 19, 17); line(19, 17, 19, 14)
                 line(9, 20, 15, 20)
+            }
+            WorkspaceGlyph.Wallet -> {
+                frame(3, 6, 18, 14)
+                frame(14, 11, 7, 5)
+                line(7, 6, 16, 3)
+                line(17, 13, 18, 13)
+            }
+            WorkspaceGlyph.Reverse -> {
+                drawArc(color, startAngle = 205f, sweepAngle = 280f, useCenter = false,
+                    topLeft = point(4, 4), size = Size(16 * unit, 16 * unit), style = Stroke(stroke))
+                line(4, 5, 4, 11); line(4, 11, 10, 11)
+            }
+            WorkspaceGlyph.Layers -> {
+                line(3, 8, 12, 3); line(12, 3, 21, 8); line(21, 8, 12, 13); line(12, 13, 3, 8)
+                line(3, 13, 12, 18); line(12, 18, 21, 13)
+                line(3, 17, 12, 22); line(12, 22, 21, 17)
+            }
+            WorkspaceGlyph.Alert -> {
+                drawCircle(color, 9 * unit, point(12, 12), style = Stroke(stroke))
+                line(12, 7, 12, 13); line(12, 17, 12, 17)
+            }
+            WorkspaceGlyph.Transfer -> {
+                line(4, 8, 20, 8); line(16, 4, 20, 8); line(20, 8, 16, 12)
+                line(20, 16, 4, 16); line(8, 12, 4, 16); line(4, 16, 8, 20)
             }
             WorkspaceGlyph.Close -> {
                 line(6, 6, 18, 18); line(18, 6, 6, 18)

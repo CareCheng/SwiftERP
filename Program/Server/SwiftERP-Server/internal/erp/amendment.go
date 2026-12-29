@@ -70,6 +70,7 @@ func (a *app) amendDocument(w http.ResponseWriter, r *http.Request, _ principal,
 			if input.DueDate != "" && (doc.SupplierID == "" || input.DueDate < doc.BusinessDate) {
 				return result, invalid("付款到期日须用于有供应商的入库单，且不早于入库业务日")
 			}
+			repriced := false
 			for _, old := range doc.Lines {
 				line, ok := newLines[old.ID]
 				if !ok {
@@ -78,7 +79,16 @@ func (a *app) amendDocument(w http.ResponseWriter, r *http.Request, _ principal,
 				if old.UnitPrice != line.UnitPrice && doc.Paid != "0.00" {
 					return result, conflict("receipt_has_payments", "修改入库价格前，请先冲销该单据的付款")
 				}
+				if old.UnitPrice != line.UnitPrice && (doc.ProductionOutput != "" || doc.ProductionIssueID != "") {
+					return result, conflict("production_price_managed", "生产成本由实际领料和加工费结转")
+				}
 				if err := amendLine(ctx, tx, doc.Type, old, line); err != nil {
+					return result, err
+				}
+				repriced = repriced || old.UnitPrice != line.UnitPrice
+			}
+			if repriced && doc.Type == "receipt" {
+				if err := revalueProductionFrom(ctx, tx, target); err != nil {
 					return result, err
 				}
 			}

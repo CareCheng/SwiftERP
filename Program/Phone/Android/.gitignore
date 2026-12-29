@@ -7,3 +7,4 @@ build/
 /keystore.properties
 *.jks
 *.keystore
+!/signing/swifterp-release-cert.pem

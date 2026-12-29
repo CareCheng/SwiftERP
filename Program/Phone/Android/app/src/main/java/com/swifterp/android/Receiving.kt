@@ -198,7 +198,7 @@ internal fun SettlementPopup(api: SwiftApi, warehouse: String, limits: Settlemen
     var error by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf("") }
     val selected = rows.filter { it.getString("id") in ids }
-        .sortedWith(compareBy({ it.optString("businessDate") }, { it.optString("number").substringAfter("ST-").toLongOrNull() ?: 0 }))
+        .sortedWith(compareBy({ it.optString("businessDate") }, { it.optLong("postingSequence") }, { it.getString("id") }))
     val total = selected.fold(BigDecimal.ZERO.setScale(2)) { value, row -> value + row.getString("outstanding").toBigDecimal() }
     val amount = entered ?: total.toPlainString()
     val amountValue = amount.takeIf { it.matches(Regex("[0-9]{1,11}(\\.[0-9]{1,2})?")) }?.toBigDecimalOrNull() ?: BigDecimal.ZERO

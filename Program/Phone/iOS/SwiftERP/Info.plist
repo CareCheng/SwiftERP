@@ -24,6 +24,12 @@
     <string>$(SWIFTERP_UPDATE_CHANNEL)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>com.swifterp.ios.sync</string></array>
+    <key>UIBackgroundModes</key>
+    <array><string>fetch</string></array>
+    <key>NSFaceIDUsageDescription</key>
+    <string>使用设备验证解锁 SwiftERP 离线工作区。</string>
     <key>NSCameraUsageDescription</key>
     <string>扫描商品条码、二维码和 SN 序列号，填入当前表单。</string>
     <key>NSLocalNetworkUsageDescription</key>

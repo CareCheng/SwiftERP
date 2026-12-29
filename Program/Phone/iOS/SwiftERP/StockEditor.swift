@@ -6,6 +6,7 @@ private struct DraftLine: Identifiable {
     var quantity: String
     var price = ""
     var serial = ""
+    var batchNumber = ""
     var fields: [CustomEntry]
     let locked: Int
 
@@ -15,6 +16,18 @@ private struct DraftLine: Identifiable {
         fields = receipt ? item.receiptFields ?? [] : []
         locked = fields.count
     }
+
+    init(_ line: LocalDraft.Line) {
+        item = line.item
+        quantity = line.quantity
+        price = line.price
+        serial = line.serial
+        batchNumber = line.batchNumber ?? ""
+        fields = line.fields
+        locked = line.locked
+    }
+
+    var draft: LocalDraft.Line { LocalDraft.Line(item: item, quantity: quantity, price: price, serial: serial, fields: fields, locked: locked, batchNumber: batchNumber) }
 
     var sku: String { item.skuId ?? item.id }
     var serialLabel: String { item.serialLabel ?? "" }
@@ -33,10 +46,13 @@ private struct DraftLine: Identifiable {
         return item.quantity.flatMap { Decimal(string: $0) }.map { number <= $0 } ?? (number <= 1_000_000_000)
     }
 
-    func payload(receipt: Bool) -> [String: Any] {
+    func payload(receipt: Bool, outputBatch: String?) -> [String: Any] {
         var values: [String: Any] = [receipt ? "skuId" : "sourceLineId": item.id, "quantity": decimalQuantity,
             "unitPrice": price.replacingOccurrences(of: ",", with: "."), "customFields": fields.map(\.payload)]
-        if receipt && !serialLabel.isEmpty { values["serial"] = serial.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if receipt {
+            values["batchNumber"] = (outputBatch ?? batchNumber).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !serialLabel.isEmpty { values["serial"] = serial.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
         return values
     }
 }
@@ -48,6 +64,8 @@ struct StockEditor: View {
     let defaultWarehouse: StockRecord?
     let original: StockRecord?
     var seed: [StockRecord] = []
+    var offline: LocalOrder? = nil
+    var production: ProductionDraft? = nil
     let close: () -> Void
     let saved: (WriteResult) -> Void
 
@@ -67,6 +85,10 @@ struct StockEditor: View {
     @State private var name = ""
     @State private var code = ""
     @State private var unit = "件"
+    @State private var itemKind = "goods"
+    @State private var output: StockRecord?
+    @State private var fee = ""
+    @State private var outputBatch = ""
     @State private var address = ""
     @State private var variants = [ProductVariant()]
     @State private var productBarcode = ""
@@ -76,7 +98,7 @@ struct StockEditor: View {
     @State private var barcodeFilter = ""
     @State private var picker: String?
     @State private var initialized = false
-    @State private var initialSupplierStep = true
+    @State private var draftID = localDocumentID()
     @State private var confirmation = false
     @State private var busy = false
     @State private var error: String?
@@ -85,6 +107,7 @@ struct StockEditor: View {
     @State private var lastPayload: Data?
 
     private var editing: Bool { original != nil && ([.product, .supplier, .warehouse].contains(kind)) }
+    private var work: ProductionDraft? { offline?.form?.production ?? production }
     private var receipt: Bool { kind == .receipt }
     private var posting: Bool { receipt || kind == .shipment }
     private var source: StockRecord? { !receipt ? lines.first?.item : nil }
@@ -95,17 +118,23 @@ struct StockEditor: View {
         switch picker {
         case "/warehouses": "选择仓库"
         case "/suppliers": "选择供应商"
+        case "/finished-product": "选择成品 SKU"
         case "/products": "选择商品"
         case "/inventory": "选择库存批次"
-        default: confirmation ? "确认过账" : editing ? (kind == .product ? "编辑商品" : kind == .supplier ? "编辑供应商" : "编辑仓库") : kind.title
+        default: confirmation ? "确认提交" : editing ? (kind == .product ? "编辑商品" : kind == .supplier ? "编辑供应商" : "编辑仓库") : work != nil ? (receipt ? "完工入库" : "生产领料") : kind.title
         }
     }
 
+    private var draft: LocalDraft {
+        LocalDraft(type: kind.rawValue, date: businessDate, dueDate: dueDate, note: note,
+            supplier: supplier, warehouse: chosenWarehouse, lines: lines.map(\.draft), production: work, output: output, fee: fee, outputBatch: outputBatch)
+    }
+
     var body: some View {
-        let returning = picker != nil && !(receipt && initialSupplierStep)
-        SwiftSheet(title: heading, locked: busy, width: picker != nil ? 485 : confirmation ? 690 : posting ? 780 : kind == .product ? 620 : 480,
+        let returning = picker != nil
+        SwiftSheet(title: heading, locked: busy, width: picker != nil ? 485 : confirmation ? 690 : posting ? 780 : kind == .product ? 620 : 480, page: posting || kind == .reversal,
             close: { if returning { picker = nil; barcodeFilter = "" } else { close() } },
-            primaryTitle: picker == nil ? (busy ? "正在提交…" : confirmation ? "确认过账" : posting ? "核对单据" : kind == .reversal ? "确认冲销" : "保存") : nil,
+            primaryTitle: picker == nil ? (busy ? "正在提交…" : confirmation ? "确认提交" : posting ? "核对单据" : kind == .reversal ? "确认冲销" : "保存") : nil,
             primaryDisabled: editing && !profileReady, primaryAction: { Task { await submit() } },
             back: returning ? ("返回单据", { picker = nil; barcodeFilter = "" }) :
                 confirmation ? ("返回编辑", { confirmation = false; error = nil }) : nil,
@@ -115,20 +144,20 @@ struct StockEditor: View {
                 if picker == "/suppliers" {
                     Text("供应商为选填项。").font(.subheadline).foregroundStyle(.secondary)
                     Button {
-                        supplier = nil; dueDate = ""; self.picker = nil; initialSupplierStep = false
+                        supplier = nil; dueDate = ""; self.picker = nil
                     } label: {
-                        Text(initialSupplierStep ? "跳过供应商" : "不指定供应商").frame(maxWidth: .infinity)
+                        Text("不指定供应商").frame(maxWidth: .infinity)
                     }.buttonStyle(SwiftAction())
                 }
-                ChoiceList(api: api, path: picker, warehouse: picker == "/warehouses" ? scopedWarehouse : picker == "/inventory" ? warehouseID : "", barcode: barcodeFilter,
+                ChoiceList(api: api, path: picker == "/finished-product" ? "/products" : picker, warehouse: picker == "/warehouses" ? scopedWarehouse : picker == "/inventory" ? warehouseID : "", barcode: barcodeFilter, itemKind: picker == "/finished-product" ? "finished" : "",
                     chooseGroup: picker == "/inventory" ? { group in addGroup(group); self.picker = nil } : nil) {
                     switch picker {
                     case "/warehouses": warehouse = $0
                     case "/suppliers": supplier = $0
+                    case "/finished-product": output = $0
                     default: add($0)
                     }
                     self.picker = nil
-                    initialSupplierStep = false
                     barcodeFilter = ""
                 }
             } else {
@@ -146,8 +175,20 @@ struct StockEditor: View {
         .onAppear {
             guard !initialized else { return }
             initialized = true
-            if receipt { picker = "/suppliers" }
-            lines = seed.map { DraftLine($0, receipt: false, full: true) }
+            if let offline, let saved = offline.form {
+                draftID = offline.id
+                warehouse = saved.warehouse
+                supplier = saved.supplier
+                businessDate = saved.date
+                dueDate = saved.dueDate
+                note = saved.note
+                lines = saved.lines.map(DraftLine.init)
+                output = saved.output
+                fee = saved.fee ?? ""
+                outputBatch = saved.outputBatch ?? ""
+                return
+            }
+            lines = work?.item.map { [DraftLine($0, receipt: true)] } ?? seed.map { DraftLine($0, receipt: false, full: true) }
             if lines.count == 1 { expanded = lines.first?.id }
             guard editing, let original else { return }
             name = original.name ?? ""
@@ -155,6 +196,7 @@ struct StockEditor: View {
             address = original.address ?? ""
             profileVersion = original.version
             unit = original.unit ?? "件"
+            itemKind = original.kind ?? "goods"
             customFields = original.customFields ?? []
             receiptFields = original.receiptFields ?? []
             serialLabel = original.serialLabel ?? ""
@@ -162,6 +204,10 @@ struct StockEditor: View {
             contact = original.contact ?? ""
             phone = original.phone ?? ""
             note = original.note ?? ""
+        }
+        .onChange(of: draft) { _, updated in
+            guard posting, initialized, offline != nil || !updated.lines.isEmpty || !updated.note.isEmpty || updated.supplier != nil || updated.output != nil else { return }
+            do { try api.saveDraft(id: draftID, draft: updated) } catch { self.error = error.localizedDescription }
         }
         .task {
             do {
@@ -176,6 +222,7 @@ struct StockEditor: View {
                         productBarcode = item.productBarcode ?? ""
                         name = item.name ?? ""
                         unit = item.unit ?? "件"
+                        itemKind = item.kind ?? "goods"
                         serialLabel = item.serialLabel ?? ""
                         serialTracking = !serialLabel.isEmpty
                         customFields = item.customFields ?? []
@@ -199,8 +246,13 @@ struct StockEditor: View {
                 SectionHeading("单据信息")
                 LabeledContent("仓库", value: warehouseName)
                 LabeledContent("业务日期", value: businessDate.isEmpty ? "组织当天" : businessDate)
-                if receipt { LabeledContent("供应商", value: supplier?.name ?? "未指定") }
-                totals
+                if work == nil {
+                    if receipt { LabeledContent("供应商", value: supplier?.name ?? "未指定") }
+                    totals
+                } else if receipt {
+                    LabeledContent("生产单", value: work?.number ?? "")
+                    LabeledContent("加工费", value: fee.isEmpty ? "¥0.00" : "¥" + fee)
+                } else { LabeledContent("成品", value: output?.catalogName ?? "") }
             }
             let groups = Dictionary(grouping: lines) { line in
                 [line.sku, line.priceValue.map { NSDecimalNumber(decimal: $0).stringValue } ?? ""]
@@ -211,11 +263,13 @@ struct StockEditor: View {
                 let group = groups[key, default: []]
                 let quantity = group.reduce(Decimal.zero) { $0 + $1.quantityValue }
                 let references = group.map {
-                    receipt ? $0.serial : [$0.item.receiptNumber, $0.item.serial].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
+                    let parts = receipt ? [work == nil ? $0.batchNumber : outputBatch, $0.serial] : [$0.item.batchNumber, $0.item.receiptNumber, $0.item.serial]
+                    return parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
                 }.filter { !$0.isEmpty }.joined(separator: "、")
                 SwiftCard {
                     Text("\(line.item.nameAndCode) · \(NSDecimalNumber(decimal: quantity).stringValue) \(line.item.unit ?? "")").font(.headline)
-                    VisibleFields(entries: [("批次 / 按件码", references), ("单价（CNY）", line.price.isEmpty ? "待补" : line.price)])
+                    VisibleFields(entries: [("批次 / 按件码", references),
+                        ("单价（CNY）", work == nil ? (line.price.isEmpty ? "待补" : line.price) : nil)])
                 }
             }
         }
@@ -225,7 +279,15 @@ struct StockEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             SwiftCard {
                 SectionHeading("单据信息")
-                if receipt {
+                if work != nil && !receipt {
+                    WorkspaceRow(title: "成品 SKU", value: output?.catalogName ?? "选择成品") { picker = "/finished-product" }
+                }
+                if work != nil && receipt {
+                    LabeledContent("生产单", value: work?.number ?? "")
+                    SwiftField(label: "成品批次号", value: $outputBatch, scanLimit: 100)
+                    SwiftField(label: "加工费（CNY）", value: $fee, keyboard: .decimalPad)
+                }
+                if receipt && work == nil {
                     WorkspaceRow(title: "供应商（选填）", value: supplier?.name ?? "未指定供应商", icon: "person.crop.circle") {
                         picker = "/suppliers"
                     }
@@ -237,18 +299,20 @@ struct StockEditor: View {
                 DateInput(label: "业务日期", value: $businessDate)
             }
             SectionHeading(receipt ? "商品明细" : "出库明细")
-            if !lines.isEmpty { totals }
+            if !lines.isEmpty && work == nil { totals }
             HStack(spacing: 8) {
                 Button {
-                    barcodeFilter = ""; picker = receipt ? "/products" : "/inventory"
+                    if let item = work?.item { add(item) }
+                    else { barcodeFilter = ""; picker = receipt ? "/products" : "/inventory" }
                 } label: {
-                    Label(receipt ? "添加商品" : "添加库存批次", systemImage: "plus").frame(maxWidth: .infinity)
+                    Label(work?.item != nil ? "添加成品明细" : receipt ? "添加商品" : "添加库存批次", systemImage: "plus").frame(maxWidth: .infinity)
                 }.buttonStyle(SwiftAction())
-                if receipt { ScanButton(label: "扫码匹配商品", maxBytes: 100) { barcode in Task { await scan(barcode) } } }
+                    .disabled(work?.item != nil && work?.item?.serialLabel?.isEmpty != false && !lines.isEmpty)
+                if receipt && work == nil { ScanButton(label: "扫码匹配商品", maxBytes: 100) { barcode in Task { await scan(barcode) } } }
             }.disabled(lines.count >= 50)
             ForEach($lines) { $line in
-                let detail = [line.item.receiptNumber ?? line.item.code ?? "",
-                    receipt ? line.serial : line.item.serial ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                let detail = (receipt ? [line.item.code, line.batchNumber, line.serial] : [line.item.batchNumber, line.item.receiptNumber, line.item.serial])
+                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                 SwiftCard {
                     DisclosureGroup(isExpanded: Binding(get: { expanded == line.id }, set: { expanded = $0 ? line.id : nil })) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -274,7 +338,7 @@ struct StockEditor: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(line.item.catalogName).font(.headline)
-                            Text("\(line.quantity) \(line.item.unit ?? "") · \(line.price.isEmpty ? "待补价格" : "¥" + line.price)")
+                            Text("\(line.quantity) \(line.item.unit ?? "")" + (work == nil ? " · " + (line.price.isEmpty ? "待补价格" : "¥" + line.price) : ""))
                                 .font(.subheadline).monospacedDigit()
                             if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
                         }.frame(minHeight: 44, alignment: .leading)
@@ -305,7 +369,8 @@ struct StockEditor: View {
         } else if receipt {
             SwiftField(label: item.serialLabel, value: line.serial, scanLimit: 120).frame(maxWidth: 300)
         }
-        SwiftField(label: receipt ? "入库单价（CNY）" : "出库单价（CNY）", value: line.price, keyboard: .decimalPad).frame(maxWidth: 210)
+        if receipt && work == nil { SwiftField(label: "批次号", value: line.batchNumber, scanLimit: 100) }
+        if work == nil { SwiftField(label: receipt ? "入库单价（CNY）" : "出库单价（CNY）", value: line.price, keyboard: .decimalPad).frame(maxWidth: 210) }
     }
 
     private var catalogForm: some View {
@@ -322,6 +387,9 @@ struct StockEditor: View {
                 }
                 if kind == .product {
                     SwiftField(label: "基本单位", value: $unit)
+                    Picker("商品用途", selection: $itemKind) {
+                        ForEach(ItemKind.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                    }
                     Toggle("入库时录入每件 SN", isOn: $serialTracking).onChange(of: serialTracking) { _, enabled in
                         if enabled && serialLabel.isEmpty { serialLabel = "SN 码" }
                     }
@@ -391,10 +459,15 @@ struct StockEditor: View {
     private func submit() async {
         error = nil
         let path: String
-        let fields: [String: Any]
+        var fields: [String: Any]
         if posting {
             guard !warehouseID.isEmpty, !lines.isEmpty, lines.allSatisfy(\.valid) else {
                 error = "请选择仓库并检查商品数量与批次可用量"
+                return
+            }
+            if work != nil && !receipt && output == nil { error = "请选择生产后的成品"; return }
+            if work != nil && receipt && !fee.isEmpty && fee.range(of: #"^[0-9]+([.,][0-9]{1,2})?$"#, options: .regularExpression) == nil {
+                error = "请输入有效的加工费"
                 return
             }
             let tagged = receipt ? lines.filter { !$0.serialLabel.isEmpty } : []
@@ -410,7 +483,11 @@ struct StockEditor: View {
             if !confirmation { confirmation = true; return }
             path = "/documents"
             fields = ["type": kind.rawValue, "warehouseId": warehouseID, "supplierId": supplier?.id ?? "",
-                "businessDate": businessDate, "dueDate": dueDate, "note": note, "lines": lines.map { $0.payload(receipt: receipt) }]
+                "businessDate": businessDate, "dueDate": dueDate, "note": note, "lines": lines.map { $0.payload(receipt: receipt, outputBatch: work != nil ? outputBatch : nil) }]
+            if let work {
+                fields["production"] = receipt ? ["issueId": work.issueId ?? "", "processingCost": fee.replacingOccurrences(of: ",", with: ".")]
+                    : ["outputSkuId": output?.id ?? ""]
+            }
         } else if kind == .reversal, let original {
             path = "/documents/\(original.id)/reverse"
             fields = ["note": note]
@@ -420,7 +497,7 @@ struct StockEditor: View {
                 error = "请填写按件码名称"
                 return
             }
-            fields = ["name": name, "unit": unit, "customFields": customFields.map(\.payload),
+            fields = ["name": name, "unit": unit, "kind": itemKind, "customFields": customFields.map(\.payload),
                 "receiptFields": receiptFields.map(\.payload), "serialLabel": serialTracking ? serialLabel : "",
                 "productBarcode": productBarcode, "variants": variants.map(\.payload)]
         } else if kind == .supplier {
@@ -434,6 +511,10 @@ struct StockEditor: View {
         busy = true
         defer { busy = false }
         do {
+            if posting {
+                saved(try await api.submitStock(id: draftID, fields: fields, draft: draft))
+                return
+            }
             let fingerprint = try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)
             if lastPayload != fingerprint { lastPayload = fingerprint; key = UUID().uuidString }
             saved(try await api.write(path, fields, key: key, version: editing ? profileVersion : nil))

@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const quantityScale int64 = 1000
@@ -41,86 +40,103 @@ func decimalQuantity(value int64) string {
 	return result
 }
 
-type dayActivity struct {
-	Date      string `json:"date"`
-	Receipts  int    `json:"receipts"`
-	Shipments int    `json:"shipments"`
-}
-
-func (a *app) summary(w http.ResponseWriter, r *http.Request, _ principal, auth authentication) error {
-	ctx := r.Context()
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	p, err := actor(ctx, tx, auth)
-	if err != nil {
-		return err
-	}
-	scope, err := listInput(r, p)
-	if err != nil {
-		return err
-	}
-	zone, err := time.LoadLocation(p.Timezone)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	start := now.In(zone).AddDate(0, 0, -6)
-	result := struct {
-		Products   int           `json:"products"`
-		Warehouses int           `json:"warehouses"`
-		Stocked    int           `json:"stocked"`
-		Today      int           `json:"today"`
-		UpdatedAt  string        `json:"updatedAt"`
-		Activity   []dayActivity `json:"activity"`
-	}{UpdatedAt: timestamp(now)}
-	err = tx.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM skus WHERE org_id=?),
-		(SELECT count(*) FROM warehouses WHERE org_id=? AND (?='' OR id=?)),
-		(SELECT count(*) FROM inventory_lots b JOIN stock_lines l ON l.id=b.receipt_line_id JOIN stock_documents d ON d.id=l.document_id WHERE d.org_id=? AND b.quantity>0 AND (?='' OR d.warehouse_id=?)),
-		(SELECT count(*) FROM stock_documents WHERE org_id=? AND business_date=? AND (?='' OR warehouse_id=?))`,
-		p.OrgID, p.OrgID, scope.warehouse, scope.warehouse, p.OrgID, scope.warehouse, scope.warehouse,
-		p.OrgID, now.In(zone).Format(time.DateOnly), scope.warehouse, scope.warehouse).
-		Scan(&result.Products, &result.Warehouses, &result.Stocked, &result.Today)
-	if err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT business_date,sum(type='receipt'),sum(type='shipment') FROM stock_documents
-		WHERE org_id=? AND business_date BETWEEN ? AND ? AND (?='' OR warehouse_id=?) GROUP BY business_date`,
-		p.OrgID, start.Format(time.DateOnly), now.In(zone).Format(time.DateOnly), scope.warehouse, scope.warehouse)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	days := make(map[string]dayActivity)
-	for rows.Next() {
-		var day dayActivity
-		if err := rows.Scan(&day.Date, &day.Receipts, &day.Shipments); err != nil {
-			return err
-		}
-		days[day.Date] = day
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for offset := 0; offset < 7; offset++ {
-		date := start.AddDate(0, 0, offset).Format(time.DateOnly)
-		day := days[date]
-		day.Date = date
-		result.Activity = append(result.Activity, day)
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	send(w, 200, result)
-	return nil
-}
-
 func absQuantity(quantity int64) int64 {
 	if quantity < 0 {
 		return -quantity
 	}
 	return quantity
+}
+
+const inventoryValuation = ` AND (?='' OR l.cost_known=(?='priced'))`
+
+type balance struct {
+	ID                    string `json:"id"`
+	WarehouseID           string `json:"warehouseId"`
+	Warehouse             string `json:"warehouse"`
+	SKUID                 string `json:"skuId"`
+	BatchID               string `json:"batchId"`
+	BatchNumber           string `json:"batchNumber"`
+	ItemKind              string `json:"itemKind"`
+	SourceCount           int    `json:"sourceCount"`
+	ReceiptCount          int    `json:"receiptCount"`
+	ProductionIssueID     string `json:"productionIssueId,omitempty"`
+	ProductionIssueNumber string `json:"productionIssueNumber,omitempty"`
+	Code                  string `json:"code"`
+	Name                  string `json:"name"`
+	Specification         string `json:"specification"`
+	Unit                  string `json:"unit"`
+	Quantity              string `json:"quantity"`
+	StockValue            string `json:"stockValue"`
+	Priced                bool   `json:"priced"`
+	SerialLabel           string `json:"serialLabel"`
+	Serial                string `json:"serial"`
+	Supplier              string `json:"supplier"`
+	SupplierID            string `json:"supplierId"`
+	ReceiptID             string `json:"receiptId"`
+	ReceiptNumber         string `json:"receiptNumber"`
+	BusinessDate          string `json:"businessDate"`
+	Barcode               string `json:"barcode"`
+	ProductBarcode        string `json:"productBarcode"`
+}
+
+const inventoryFrom = ` FROM inventory_lots b JOIN stock_lines l ON l.id=b.receipt_line_id JOIN stock_documents d ON d.id=l.document_id
+	JOIN warehouses w ON w.id=d.warehouse_id JOIN skus s ON s.id=l.sku_id JOIN products p ON p.id=s.product_id
+	JOIN batches batch ON batch.id=l.batch_id
+	LEFT JOIN stock_documents production ON production.id=d.production_issue_id
+	LEFT JOIN catalog_barcodes sc ON sc.sku_id=s.id
+	LEFT JOIN catalog_barcodes pc ON pc.product_id=p.id AND pc.sku_id IS NULL`
+
+const inventorySelect = `SELECT l.id,d.warehouse_id,w.name,s.id,s.code,p.name,p.unit,s.specification,b.quantity,b.stock_value,
+	l.cost_known,l.serial_label,l.serial,d.supplier_name,COALESCE(d.supplier_id,''),d.id,d.number,d.business_date,COALESCE(sc.code,''),COALESCE(pc.code,''),
+	batch.id,batch.number,p.kind,1,1,COALESCE(production.id,''),COALESCE(production.number,'')` + inventoryFrom
+
+const inventoryScope = ` WHERE d.org_id=? AND (?='' OR w.id=?) AND (?='' OR d.supplier_id=?) AND (?='' OR s.id=?)
+	AND (?='' OR batch.id=?) AND (?='' OR p.kind=?) AND b.quantity>0`
+
+const inventorySearch = ` AND (s.code||' '||p.name||' '||s.specification||' '||p.custom_fields||' '||d.supplier_name||' '||w.name||' '||
+	batch.number||' '||d.number||' '||COALESCE(production.number,'')||' '||l.serial||' '||COALESCE(sc.code,'')||' '||COALESCE(pc.code,'')||' '||l.custom_fields) LIKE ? ESCAPE '\'`
+
+const inventoryGroup = `SELECT batch.id||w.id,w.id,w.name,s.id,s.code,p.name,p.unit,s.specification,SUM(b.quantity),SUM(b.stock_value),
+	MIN(l.cost_known),'','',
+	CASE WHEN COUNT(DISTINCT d.supplier_name)=1 THEN MIN(d.supplier_name) ELSE '' END,'',
+	CASE WHEN COUNT(DISTINCT d.id)=1 THEN MIN(d.id) ELSE '' END,
+	CASE WHEN COUNT(DISTINCT d.id)=1 THEN MIN(d.number) ELSE '' END,
+	MAX(d.business_date),COALESCE(sc.code,''),COALESCE(pc.code,''),
+	batch.id,batch.number,p.kind,COUNT(*),COUNT(DISTINCT d.id),
+	CASE WHEN COUNT(DISTINCT COALESCE(production.id,''))=1 THEN COALESCE(MIN(production.id),'') ELSE '' END,
+	CASE WHEN COUNT(DISTINCT COALESCE(production.id,''))=1 THEN COALESCE(MIN(production.number),'') ELSE '' END`
+
+func scanBalance(s rowScanner) (balance, string, error) {
+	var row balance
+	var qty, value int64
+	err := s.Scan(&row.ID, &row.WarehouseID, &row.Warehouse, &row.SKUID, &row.Code, &row.Name, &row.Unit, &row.Specification, &qty, &value,
+		&row.Priced, &row.SerialLabel, &row.Serial, &row.Supplier, &row.SupplierID, &row.ReceiptID, &row.ReceiptNumber, &row.BusinessDate, &row.Barcode, &row.ProductBarcode,
+		&row.BatchID, &row.BatchNumber, &row.ItemKind, &row.SourceCount, &row.ReceiptCount, &row.ProductionIssueID, &row.ProductionIssueNumber)
+	row.Quantity, row.StockValue = decimalQuantity(qty), decimalMoney(value)
+	return row, row.ID, err
+}
+
+func (a *app) inventory(w http.ResponseWriter, r *http.Request, _ principal, auth authentication) error {
+	query := r.URL.Query()
+	supplier, sku, batch, kind := query.Get("supplierId"), query.Get("skuId"), query.Get("batchId"), query.Get("itemKind")
+	if (supplier != "" && !validID(supplier)) || (sku != "" && !validID(sku)) || (batch != "" && !validID(batch)) || (kind != "" && !itemKind(kind)) {
+		return invalid("库存筛选参数无效")
+	}
+	valuation := query.Get("valuation")
+	if valuation != "" && valuation != "priced" && valuation != "pending" {
+		return invalid("库存计价筛选无效")
+	}
+	var statement string
+	switch query.Get("view") {
+	case "", "sources":
+		statement = inventorySelect + inventoryScope + inventoryValuation + " AND l.id<?" + inventorySearch + " ORDER BY l.id DESC LIMIT ?"
+	case "batches":
+		statement = inventoryGroup + inventoryFrom + inventoryScope + inventoryValuation + " AND batch.id||w.id<?" + inventorySearch +
+			" GROUP BY batch.id,w.id ORDER BY batch.id||w.id DESC LIMIT ?"
+	default:
+		return invalid("库存视图无效")
+	}
+	return readPage(a, w, r, auth, "", statement, scanBalance, func(p principal, q listQuery) []any {
+		return append(warehouseScope(p, q), supplier, supplier, sku, sku, batch, batch, kind, kind, valuation, valuation)
+	})
 }

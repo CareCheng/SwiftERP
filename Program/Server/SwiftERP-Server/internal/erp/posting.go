@@ -2,9 +2,12 @@ package erp
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -13,6 +16,7 @@ type postingLine struct {
 	Serial       string        `json:"serial,omitempty"`
 	SKUID        string        `json:"skuId,omitempty"`
 	SourceLineID string        `json:"sourceLineId,omitempty"`
+	BatchNumber  string        `json:"batchNumber,omitempty"`
 	Quantity     string        `json:"quantity"`
 	UnitPrice    string        `json:"unitPrice"`
 	CustomFields []customField `json:"customFields"`
@@ -21,6 +25,11 @@ type postingLine struct {
 type posting struct {
 	Type, WarehouseID, Note, SupplierID, BusinessDate, DueDate string
 	Lines                                                      []postingLine
+	ClientDocumentID                                           string             `json:"clientDocumentId,omitempty"`
+	Number                                                     string             `json:"number,omitempty"`
+	ClientRecordedAt                                           string             `json:"clientRecordedAt,omitempty"`
+	Production                                                 *productionPosting `json:"production,omitempty"`
+	productionIssue                                            string
 }
 
 func validatePosting(input *posting) error {
@@ -44,10 +53,21 @@ func validatePosting(input *posting) error {
 	default:
 		return invalid("请选择入库或出库")
 	}
+	if input.ClientDocumentID != "" || input.Number != "" || input.ClientRecordedAt != "" {
+		_, dateError := time.Parse(time.RFC3339, input.ClientRecordedAt)
+		if !clientDocumentPattern.MatchString(input.ClientDocumentID) || !externalNumberPattern.MatchString(input.Number) ||
+			!strings.HasPrefix(input.Number, stockNumberPrefix(input.Type)+"-") || dateError != nil || input.BusinessDate == "" {
+			return invalid("离线单据须包含有效标识、随机单号、录入时间和业务日期")
+		}
+	}
 	seen := make(map[string]bool)
 	for i := range input.Lines {
 		l := &input.Lines[i]
 		l.Serial = strings.TrimSpace(l.Serial)
+		l.BatchNumber = strings.ToUpper(strings.TrimSpace(l.BatchNumber))
+		if l.BatchNumber != "" && (input.Type != "receipt" || !textValid(l.BatchNumber, 100)) {
+			return invalid("请输入有效的入库批号")
+		}
 		if l.Serial != "" && !textValid(l.Serial, 120) {
 			return invalid("按件码须为 1 至 120 字节")
 		}
@@ -57,7 +77,7 @@ func validatePosting(input *posting) error {
 			}
 		} else {
 			if !documentID.MatchString(l.SourceLineID) || l.SKUID != "" || l.Serial != "" || seen[l.SourceLineID] {
-				return invalid("请选择库存批次，每批次只能添加一次")
+				return invalid("请选择入库来源，每个来源只能添加一次")
 			}
 			seen[l.SourceLineID] = true
 		}
@@ -75,12 +95,13 @@ func validatePosting(input *posting) error {
 			return err
 		}
 	}
-	return nil
+	return validateProduction(input)
 }
 
 type ledgerLine struct {
 	ID, SKU, Code, Name, Unit, Source, Reverses string
 	SerialLabel, Serial                         string
+	BatchID                                     string
 	Quantity, After, Value                      int64
 	Price, Amount                               sql.NullInt64
 	Known                                       bool
@@ -98,21 +119,80 @@ func lineAmount(price sql.NullInt64, quantity int64) (sql.NullInt64, error) {
 	return sql.NullInt64{Int64: amount, Valid: true}, nil
 }
 
+const numberAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+var clientDocumentPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var externalNumberPattern = regexp.MustCompile(`^(RK|CK)-[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$`)
+
+func stockNumberPrefix(kind string) string {
+	switch kind {
+	case "receipt":
+		return "RK"
+	case "shipment":
+		return "CK"
+	case "batch":
+		return "PL"
+	default:
+		return "CX"
+	}
+}
+
+func newStockNumber(kind string) string {
+	var random [16]byte
+	rand.Read(random[:])
+	var result strings.Builder
+	result.WriteString(stockNumberPrefix(kind))
+	for i, digit := range random {
+		if i%4 == 0 {
+			result.WriteByte('-')
+		}
+		result.WriteByte(numberAlphabet[digit%32])
+	}
+	return result.String()
+}
+
 func insertStockHead(ctx context.Context, tx *sql.Tx, p principal, in posting, supplierName, reverses string, now time.Time) (writeResult, error) {
-	result := writeResult{ID: orderedID(), Version: 1}
-	var seq int64
-	err := tx.QueryRowContext(ctx, `INSERT INTO stock_documents(id,org_id,warehouse_id,actor_id,type,supplier_id,supplier_name,
-		due_date,note,business_date,posted_at,reverses_id) VALUES(?,?,?,?,?,NULLIF(?,''),?,?,?,?,?,NULLIF(?,'')) RETURNING seq`,
-		result.ID, p.OrgID, in.WarehouseID, p.User.ID, in.Type, in.SupplierID, supplierName, in.DueDate, in.Note, in.BusinessDate, timestamp(now), reverses).Scan(&seq)
-	result.Number = documentNumber(seq)
+	result := writeResult{ID: orderedID(), Version: 1, Number: in.Number}
+	data, err := json.Marshal(in)
+	if err != nil {
+		return result, err
+	}
+	for attempt := 0; ; attempt++ {
+		if in.Number == "" {
+			result.Number = newStockNumber(in.Type)
+		}
+		var taken bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stock_documents WHERE org_id=? AND number=?)`, p.OrgID, result.Number).Scan(&taken); err != nil {
+			return result, err
+		}
+		if !taken {
+			break
+		}
+		if in.Number != "" || attempt == 2 {
+			return result, conflict("document_number_taken", "单号已被占用，请更换后重试")
+		}
+	}
+	var outputSKU string
+	var fee int64
+	if in.Production != nil {
+		outputSKU = in.Production.OutputSKUID
+		fee, _ = parseMoney(in.Production.ProcessingCost)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO stock_documents(id,org_id,warehouse_id,actor_id,type,supplier_id,supplier_name,
+		due_date,note,business_date,posted_at,reverses_id,number,client_document_id,client_digest,client_recorded_at,
+		production_sku_id,production_issue_id,processing_cost)
+		VALUES(?,?,?,?,?,NULLIF(?,''),?,?,?,?,?,NULLIF(?,''),?,NULLIF(?,''),?,?,NULLIF(?,''),NULLIF(?,''),?)`,
+		result.ID, p.OrgID, in.WarehouseID, p.User.ID, in.Type, in.SupplierID, supplierName,
+		in.DueDate, in.Note, in.BusinessDate, timestamp(now), reverses, result.Number, in.ClientDocumentID, tokenDigest(string(data)), in.ClientRecordedAt,
+		outputSKU, in.productionIssue, fee)
 	return result, err
 }
 
 func saveLedgerLine(ctx context.Context, tx *sql.Tx, org, document string, position int, l ledgerLine) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO stock_lines(id,document_id,position,org_id,sku_id,sku_code,product_name,unit,source_line_id,
-		reverses_line_id,quantity,balance_after,serial_label,serial,custom_fields,unit_price,amount,value_delta,cost_known)
-		VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?,?)`, l.ID, document, position, org, l.SKU, l.Code, l.Name, l.Unit,
-		l.Source, l.Reverses, l.Quantity, l.After, l.SerialLabel, l.Serial, fieldsJSON(l.Fields), l.Price, l.Amount, l.Value, l.Known)
+		reverses_line_id,quantity,balance_after,serial_label,serial,custom_fields,unit_price,amount,value_delta,cost_known,batch_id)
+		VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?,?,NULLIF(?,''))`, l.ID, document, position, org, l.SKU, l.Code, l.Name, l.Unit,
+		l.Source, l.Reverses, l.Quantity, l.After, l.SerialLabel, l.Serial, fieldsJSON(l.Fields), l.Price, l.Amount, l.Value, l.Known, l.BatchID)
 	return err
 }
 
@@ -160,6 +240,31 @@ func (a *app) postDocument(w http.ResponseWriter, r *http.Request, _ principal, 
 		if in.BusinessDate > today || (in.DueDate != "" && in.DueDate < in.BusinessDate) {
 			return empty, invalid("业务日期不能晚于今天，付款到期日不能早于业务日期")
 		}
+		if in.ClientDocumentID != "" {
+			var saved writeResult
+			var actorID, digest string
+			err := tx.QueryRowContext(ctx, `SELECT id,number,version,actor_id,client_digest FROM stock_documents
+				WHERE org_id=? AND client_document_id=?`, p.OrgID, in.ClientDocumentID).Scan(&saved.ID, &saved.Number, &saved.Version, &actorID, &digest)
+			if err == nil {
+				data, err := json.Marshal(in)
+				if err != nil {
+					return empty, err
+				}
+				if actorID != p.User.ID || digest != tokenDigest(string(data)) {
+					return empty, conflict("client_document_exists", "这张离线单据已有提交记录，请先核对结果")
+				}
+				if _, err := documentByID(ctx, tx, p, saved.ID); err != nil {
+					return empty, err
+				}
+				return saved, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return empty, err
+			}
+			if err := validateSyncHistory(ctx, tx, p.OrgID, r.Header.Get("X-SwiftERP-Sync-Cursor")); err != nil {
+				return empty, err
+			}
+		}
 		var warehouse, supplierName string
 		if err := tx.QueryRowContext(ctx, "SELECT name FROM warehouses WHERE org_id=? AND id=?", p.OrgID, in.WarehouseID).Scan(&warehouse); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -175,12 +280,24 @@ func (a *app) postDocument(w http.ResponseWriter, r *http.Request, _ principal, 
 				return empty, err
 			}
 		}
+		if err := prepareProduction(ctx, tx, p, &in); err != nil {
+			return empty, err
+		}
 		result, err := insertStockHead(ctx, tx, p, in, supplierName, "", now)
 		if err != nil {
 			return empty, err
 		}
+		batch := productionBatch(in, result.Number)
 		for i, item := range in.Lines {
+			if batch != "" {
+				item.BatchNumber = batch
+			}
 			if err := postLine(ctx, tx, p, in, item, result.ID, i); err != nil {
+				return empty, err
+			}
+		}
+		if in.productionIssue != "" {
+			if err := valueProduction(ctx, tx, result.ID); err != nil {
 				return empty, err
 			}
 		}
@@ -227,6 +344,10 @@ func postLine(ctx context.Context, tx *sql.Tx, p principal, head posting, item p
 		}
 		line.SKU, line.Code, line.Name, line.Unit, line.Fields = product.ID, product.Code, productName(product.Name, product.Specification), product.Unit, fields
 		line.After, line.Value, line.Known = qty, amount.Int64, price.Valid
+		line.BatchID, err = receiptBatch(ctx, tx, p.OrgID, line.SKU, item.BatchNumber)
+		if err != nil {
+			return err
+		}
 		if err := saveLedgerLine(ctx, tx, p.OrgID, doc, i, line); err != nil {
 			return err
 		}
@@ -248,7 +369,11 @@ func postLine(ctx context.Context, tx *sql.Tx, p principal, head posting, item p
 		return invalid("按件商品须整件出库，数量为 1")
 	}
 	if qty > before {
-		return conflict("insufficient_stock", "库存批次 "+line.Name+" 的可用数量不足，整张单据未过账")
+		if line.Serial != "" {
+			return conflict("serial_unavailable", "按件码 "+line.Serial+" 已无可用库存，整张单据未过账")
+		}
+		return conflict("insufficient_stock", "库存批次 "+line.Name+" 可用 "+decimalQuantity(before)+" "+line.Unit+
+			"，本单申请 "+decimalQuantity(qty)+" "+line.Unit+"，整张单据未过账")
 	}
 	if head.BusinessDate < receiptDate {
 		return invalid("出库日期不能早于对应入库批次的业务日期")
@@ -288,6 +413,9 @@ func (a *app) reverseDocument(w http.ResponseWriter, r *http.Request, _ principa
 		}
 		if original.Type == "reversal" || original.ReversedByID != "" {
 			return empty, conflict("already_reversed", "该单据已冲销或为冲销单")
+		}
+		if original.ProductionOutput != "" && original.ProductionReceiptID != "" {
+			return empty, conflict("production_completed", "请先冲销这张生产单的完工入库")
 		}
 		if original.Paid != "0.00" {
 			return empty, conflict("receipt_has_payments", "请先冲销该入库单的全部付款")

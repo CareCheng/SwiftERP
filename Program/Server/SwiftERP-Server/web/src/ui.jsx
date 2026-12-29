@@ -1,6 +1,21 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { AlertCircle, ChevronDown, ChevronLeft, ChevronRight, FileSearch, LoaderCircle, Search, X } from 'lucide-react'
+import { AlertCircle, ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, FileSearch, LoaderCircle, Search, X } from 'lucide-react'
 import { api, listPath } from './api'
+
+export function useResource(url, refresh, onError) {
+  const [state, setState] = useState({ url, data: null, error: null, loading: true })
+  const handleError = useRef(onError)
+  handleError.current = onError
+  useEffect(() => {
+    let active = true
+    setState(previous => ({ url, data: previous.url === url ? previous.data : null, error: null, loading: true }))
+    api(url).then(data => { if (active) setState({ url, data, error: null, loading: false }) }).catch(error => {
+      if (active) { setState({ url, data: null, error, loading: false }); handleError.current?.(error) }
+    })
+    return () => { active = false }
+  }, [url, refresh])
+  return state.url === url ? state : { data: null, error: null, loading: true }
+}
 
 export function Button({ tone = 'secondary', icon: Icon, children, className = '', ...props }) {
   return <button className={`button ${tone} ${className}`} type="button" {...props}>
@@ -41,7 +56,7 @@ export function SearchBox({ value, onChange, label = '搜索', placeholder }) {
   </label>
 }
 
-export function Picker({ label, selected, choose, chooseGroup, options, resource, scope, placeholder = '请选择', disabled, floating }) {
+export function Picker({ label, selected, choose, chooseGroup, options, resource, scope, itemKind, placeholder = '请选择', disabled, floating }) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState({ items: [] })
@@ -58,12 +73,12 @@ export function Picker({ label, selected, choose, chooseGroup, options, resource
     const timer = setTimeout(() => {
       setLoading(true)
       setError(null)
-      api(listPath(resource, { query: search, cursor, warehouse: scope, limit: 20 })).then(result => {
+      api(listPath(resource, { query: search, cursor, warehouse: scope, itemKind, limit: 20 })).then(result => {
         if (active) setPage(result)
       }).catch(error => { if (active) setError(error) }).finally(() => { if (active) setLoading(false) })
     }, 120)
     return () => { active = false; clearTimeout(timer) }
-  }, [resource, open, search, cursor, scope])
+  }, [resource, open, search, cursor, scope, itemKind])
   useEffect(() => {
     if (!open) return
     const first = popover.current.querySelector(floating ? '[aria-pressed="true"]' : 'input, button') ||
@@ -76,13 +91,13 @@ export function Picker({ label, selected, choose, chooseGroup, options, resource
   const items = options || page.items.map(item => ({
     value: item.id, label: item.name, item,
     detail: (resource === '/products' ? [item.specification, item.barcode || item.productBarcode, item.unit] :
-      resource === '/inventory' ? [item.specification, item.serial || item.receiptNumber, `可用 ${item.quantity} ${item.unit}`] :
+      resource === '/inventory' ? [item.specification, item.batchNumber, item.receiptNumber, item.serial, `可用 ${item.quantity} ${item.unit}`] :
       resource === '/warehouses' ? [item.address] : resource === '/suppliers' ? [item.contact, item.phone] : []).filter(Boolean).join('　'),
   }))
   const groups = new Map()
   if (chooseGroup) for (const { item } of items) {
     if (!item.serial) continue
-    const key = item.warehouseId + item.skuId
+    const key = item.warehouseId + item.batchId
     const group = groups.get(key) || []
     group.push(item)
     groups.set(key, group)
@@ -124,7 +139,7 @@ export function Picker({ label, selected, choose, chooseGroup, options, resource
         {!items.length && <span className="picker-note">暂无选项</span>}
         {[...groups].filter(([, group]) => group.length > 1).map(([key, group]) =>
           <button type="button" key={key} onClick={() => { chooseGroup(group); setOpen(false); trigger.current?.focus() }}>
-            添加本页 {group[0].name} · {group[0].warehouse} · {group.length} 件
+            添加本页 {group[0].name} · {group[0].batchNumber} · {group.length} 件
           </button>)}
         {items.map(item => <button type="button" key={item.value} aria-pressed={selected?.value === item.value}
           onClick={() => { choose(item); setOpen(false); trigger.current?.focus() }}><span className="picker-option"><strong>{item.label}</strong>{item.detail && <small>{item.detail}</small>}</span></button>)}
@@ -179,6 +194,10 @@ export function Dialog({ title, close, back, locked, width = 500, children }) {
 }
 
 export const typeNames = { receipt: '入库', shipment: '出库', reversal: '冲销' }
+export const itemKindNames = { goods: '普通商品', material: '原材料', finished: '成品' }
+export function documentName(row) {
+  return (row?.productionOutputSkuId || row?.purpose === 'production_issue') ? '生产领料' : (row?.productionIssueId || row?.purpose === 'production_output') ? '完工入库' : typeNames[row?.type]
+}
 export const roleNames = { admin: '系统管理员', operator: '仓库作业员', viewer: '只读成员' }
 
 export function Status({ type, children }) {
@@ -188,4 +207,19 @@ export function Status({ type, children }) {
 export function formatTime(timestamp, timezone) {
   if (!timestamp) return '—'
   return new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(timestamp))
+}
+
+export function WarehousePage({ title, close, locked, children }) {
+  const heading = useRef(null)
+  useLayoutEffect(() => {
+    heading.current?.focus({ preventScroll: true })
+    heading.current?.scrollIntoView({ block: 'start' })
+  }, [])
+  return <section className="warehouse-page" aria-label={title}>
+    <header className="warehouse-page-heading">
+      <Button icon={ArrowLeft} disabled={locked} onClick={close}>返回</Button>
+      <h1 ref={heading} tabIndex={-1}>{title}</h1>
+    </header>
+    {children}
+  </section>
 }

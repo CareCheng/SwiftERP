@@ -158,13 +158,10 @@ struct SettlementEditor: View {
 
     private var picked: [StockRecord] {
         receipts.filter { selected.contains($0.id) }.sorted {
-            let a = $0.businessDate ?? ""
-            let b = $1.businessDate ?? ""
-            return a == b ? number($0) < number($1) : a < b
+            ($0.businessDate ?? "", $0.postingSequence ?? 0, $0.id) <
+                ($1.businessDate ?? "", $1.postingSequence ?? 0, $1.id)
         }
     }
-
-    private func number(_ row: StockRecord) -> Int { Int((row.number ?? "").dropFirst(3)) ?? 0 }
     private func balance(_ row: StockRecord) -> Decimal { Decimal(string: row.outstanding ?? "") ?? 0 }
     private var total: Decimal { picked.reduce(0) { $0 + balance($1) } }
     private var amount: String { entered ?? formatted(total) }

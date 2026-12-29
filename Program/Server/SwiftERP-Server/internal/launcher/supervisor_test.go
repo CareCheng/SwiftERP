@@ -74,13 +74,13 @@ func TestManagedUpdateAndBridgeRecovery(t *testing.T) {
 	}
 
 	asset := release.Asset{SHA256: strings.Repeat("1", 64), Bytes: 1}
-	source := release.Source{MinSchema: 6, MaxSchema: 6}
+	source := release.Source{MinSchema: dbupgrade.Schema, MaxSchema: dbupgrade.Schema}
 	feed := fixtureFeed{
 		packages: map[string]string{"v0.1.3": bridge, "v0.1.4": wrapper},
 		releases: map[string]release.Manifest{},
 	}
 	for _, version := range []string{"v0.1.3", "v0.1.4"} {
-		m := release.Manifest{Identity: release.Identity{Version: version, Schema: 6}, Format: 1, MinLauncher: 1,
+		m := release.Manifest{Identity: release.Identity{Version: version, Schema: dbupgrade.Schema}, Format: 1, MinLauncher: 1,
 			Sources: []release.Source{source}, Assets: map[string]release.Asset{runtime.GOOS + "-" + runtime.GOARCH: asset}}
 		if version == "v0.1.4" {
 			m.Sources[0].Via = "v0.1.3"

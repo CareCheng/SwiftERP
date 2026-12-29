@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -259,6 +260,59 @@ func TestBatchPostingAndLaterPricing(t *testing.T) {
 	check(t, admin.call("GET", "/inventory", nil, nil), 200, &stock)
 	if len(stock.Items) != 0 {
 		t.Fatalf("reversed receipt still available: %+v", stock)
+	}
+}
+
+func TestScanEntryFields(t *testing.T) {
+	db, _ := testDatabase(t)
+	admin := webLoginForTest(t, client{handler: NewHandler(db, "https://erp.example.test", true, ServerOptions{})}, "owner")
+	warehouse := mutation(t, admin, "/warehouses", "scan-warehouse", map[string]string{"name": "扫码仓"}, 201)
+	input := productInput{Name: "扫码商品", Unit: "件", Variants: []variantInput{{}},
+		CustomFields:  []customField{{Name: "型号", Type: "text", Scan: true}},
+		ReceiptFields: []customField{{Name: "快递单号", Type: "text", Scan: true}, {Name: "订单号", Type: "text"}}}
+	item := mutation(t, admin, "/products", "scan-product-create", input, 201)
+	for _, field := range []customField{{Name: "验收", Type: "switch"}, {Name: "到货", Type: "date"}, {Name: "等级", Type: "select", Options: []string{"甲"}}} {
+		field.Scan = true
+		rejected := input
+		rejected.ReceiptFields = []customField{field}
+		mutation(t, admin, "/products", "scan-reject-"+field.Type, rejected, 422)
+	}
+	profile := func() product {
+		var row struct{ Item product }
+		check(t, admin.call("GET", "/products/"+item.ID, nil, nil), 200, &row)
+		return row.Item
+	}
+	if row := profile(); !reflect.DeepEqual(row.CustomFields, input.CustomFields) || !reflect.DeepEqual(row.ReceiptFields, input.ReceiptFields) {
+		t.Fatalf("scan settings: %+v", row)
+	}
+
+	// Apps released before this setting omit it, so template fields follow the product.
+	receipt := mutation(t, admin, "/documents", "scan-receipt-post", posting{Type: "receipt", WarehouseID: warehouse.ID,
+		Lines: []postingLine{{SKUID: item.ID, Quantity: "1", CustomFields: []customField{
+			{Name: "快递单号", Type: "text", Value: "SF-1001"}, {Name: "订单号", Type: "text", Value: "PO-1", Scan: true},
+			{Name: "箱号", Type: "text", Value: "BOX-9", Scan: true}}}}}, 201)
+	line := func() documentLine {
+		var doc stockDocument
+		check(t, admin.call("GET", "/documents/"+receipt.ID, nil, nil), 200, &doc)
+		return doc.Lines[0]
+	}
+	posted := line()
+	want := []customField{{Name: "快递单号", Type: "text", Value: "SF-1001", Scan: true}, {Name: "订单号", Type: "text", Value: "PO-1"},
+		{Name: "箱号", Type: "text", Value: "BOX-9", Scan: true}}
+	if !reflect.DeepEqual(posted.CustomFields, want) {
+		t.Fatalf("receipt fields: %+v", posted.CustomFields)
+	}
+
+	input.Variants[0].ID, input.ReceiptFields[0].Scan = item.ID, false
+	check(t, admin.call("PUT", "/products/"+item.ID, input, map[string]string{"If-Match": `"1"`, "Idempotency-Key": "scan-product-update"}), 200, nil)
+	if row := profile(); row.ReceiptFields[0].Scan || !row.CustomFields[0].Scan {
+		t.Fatalf("updated scan settings: %+v", row)
+	}
+	want[0].Value = "SF-1002"
+	check(t, admin.call("PUT", "/documents/"+receipt.ID, map[string]any{"reason": "更正单号", "lines": []amendmentLine{{ID: posted.ID, CustomFields: want}}},
+		map[string]string{"If-Match": `"1"`, "Idempotency-Key": "scan-receipt-amend"}), 200, nil)
+	if fields := line().CustomFields; !reflect.DeepEqual(fields, want) {
+		t.Fatalf("amended fields: %+v", fields)
 	}
 }
 

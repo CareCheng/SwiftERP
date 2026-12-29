@@ -4,6 +4,7 @@ package dbupgrade
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net/url"
@@ -14,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const Schema = 6
+const Schema = 8
 const Window = 6
 
 type step struct {
@@ -23,7 +24,14 @@ type step struct {
 }
 
 // Each entry converts the preceding published schema to its successor.
-var migrations = []step{}
+//
+//go:embed schema7.sql
+var schema7 string
+
+//go:embed schema8.sql
+var schema8 string
+
+var migrations = []step{{6, 7, schema7}, {7, 8, schema8}}
 
 func Open(path, mode string) (*sql.DB, error) {
 	absolute, err := filepath.Abs(path)

@@ -5,14 +5,14 @@ use std::process::Command;
 use tauri::State;
 
 #[tauri::command]
-pub fn open_passkey_browser(app: State<'_, App>, ticket: String) -> Result<(), String> {
+pub async fn open_passkey_browser(app: State<'_, App>, ticket: String) -> Result<(), String> {
     if ticket.len() != 64 || !ticket.bytes().all(|value| value.is_ascii_hexdigit()) {
         return Err("浏览器验证请求无效".into());
     }
     let mut origin = app
         .connection
         .lock()
-        .unwrap()
+        .await
         .origin
         .clone()
         .ok_or("请先配置服务端")?;
@@ -88,7 +88,7 @@ pub async fn native_passkey(
     let origin = app
         .connection
         .lock()
-        .unwrap()
+        .await
         .origin
         .clone()
         .ok_or("请先配置服务端")?;

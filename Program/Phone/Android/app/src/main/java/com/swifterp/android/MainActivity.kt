@@ -1,6 +1,12 @@
 package com.swifterp.android
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.Context
 import android.print.PrintManager
 import android.print.PrintAttributes
@@ -62,7 +68,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -96,6 +104,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,24 +120,115 @@ import java.time.format.DateTimeFormatter
 class MainActivity : ComponentActivity() {
     private val model: WorkspaceModel by viewModels()
 
+    private val unlock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) model.restore(offlineUnlocked = true)
+    }
+    private val localNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) model.connectionChanged()
+    }
+    private val networks by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { runOnUiThread { model.connectionChanged() } }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        model.openOffline = {
+            val manager = getSystemService(KeyguardManager::class.java)
+            @Suppress("DEPRECATION")
+            val intent = manager.createConfirmDeviceCredentialIntent("解锁 SwiftERP", "使用设备锁屏凭据访问离线工作区")
+            if (intent != null) unlock.launch(intent)
+            else model.restoreIssue = "请先设置设备锁屏密码，再解锁离线工作区。"
+        }
+        model.enableNetwork = { localNetwork.launch("android.permission.ACCESS_LOCAL_NETWORK") }
         setContent { SwiftTheme { SwiftWorkspace(model) } }
+        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED &&
+            !shouldShowRequestPermissionRationale("android.permission.ACCESS_LOCAL_NETWORK")) model.enableNetwork()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        networks.registerDefaultNetworkCallback(callback)
+        model.start()
+    }
+
+    override fun onStop() {
+        networks.unregisterNetworkCallback(callback)
+        model.stop()
+        super.onStop()
     }
 }
 
 internal class WorkspaceModel(application: Application) : AndroidViewModel(application) {
-    val api = SwiftApi(application)
+    val api = SwiftApi.shared(application)
     val updates = AppUpdates(application)
     var address by mutableStateOf(api.address)
     var session by mutableStateOf<Session?>(null)
     var configuring by mutableStateOf(address.isEmpty())
+    var restoreIssue by mutableStateOf("")
+    var unlockRequired by mutableStateOf(false)
+    var openOffline: () -> Unit = {}
+    var enableNetwork: () -> Unit = {}
+    private var polling: Job? = null
+    private var updating: Job? = null
+
+    fun accept(response: JSONObject) {
+        session = api.acceptSession(response)
+        connectionChanged()
+    }
 
     fun signedOut() {
         session = null
         configuring = address.isEmpty()
+        unlockRequired = false
     }
+
+    fun restore(offlineUnlocked: Boolean = false) {
+        if (session != null || configuring || updating?.isActive == true) return
+        updating = viewModelScope.launch {
+            try {
+                session = api.restore(offlineUnlocked)
+                restoreIssue = ""
+                unlockRequired = false
+            } catch (failure: ApiFailure) {
+                restoreIssue = failure.displayMessage()
+                unlockRequired = failure.code == "offline_unlock"
+            } catch (_: java.security.GeneralSecurityException) {
+                restoreIssue = "设备凭据已失效，请重新登录。"
+            }
+        }
+    }
+
+    fun connectionChanged() {
+        if (session == null) { restore(); return }
+        if (updating?.isActive == true) return
+        updating = viewModelScope.launch {
+            try {
+                val current = api.synchronize()
+                if (current != null) session = current
+                else if (api.requiresSignIn()) signedOut()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                restoreIssue = failure.displayMessage()
+            }
+        }
+    }
+
+    fun start() {
+        if (polling?.isActive == true) return
+        polling = viewModelScope.launch {
+            var interval = 15_000L
+            while (true) {
+                connectionChanged()
+                delay(interval)
+                interval = if (api.syncStatus.value.online) 15_000 else (interval * 2).coerceAtMost(120_000)
+            }
+        }
+    }
+
+    fun stop() { polling?.cancel() }
 }
 
 @Composable
@@ -241,7 +342,7 @@ private fun Gateway(model: WorkspaceModel) {
             try {
                 val current = attempt
                 val result = runPasskey(model.api, context, if (current == null) "login" else "second", current?.optString("attempt").orEmpty(), browser = browser)
-                model.session = model.api.acceptSession(result)
+                model.accept(result)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { problem = failure.displayMessage() }
             finally { busy = false }
@@ -288,7 +389,7 @@ private fun Gateway(model: WorkspaceModel) {
                                 if (result.has("attempt")) {
                                     attempt = result
                                     method = result.getJSONArray("methods").stringValues().firstOrNull().orEmpty()
-                                } else model.session = model.api.acceptSession(result)
+                                } else model.accept(result)
                                 secret = ""
                             }
                         } catch (cancelled: CancellationException) {
@@ -315,6 +416,11 @@ private fun Gateway(model: WorkspaceModel) {
                 }
                 if (attempt != null && !configuring) TextButton(onClick = { attempt = null; code = ""; problem = null },
                     enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("返回登录") }
+            }
+            if (model.restoreIssue.isNotBlank() && !configuring) Text(model.restoreIssue)
+            if (model.unlockRequired && !busy) Action("解锁离线工作区", modifier = Modifier.fillMaxWidth()) { model.openOffline() }
+            if (Build.VERSION.SDK_INT >= 37 && !busy && (configuring || model.restoreIssue.isNotBlank())) {
+                Action("允许访问局域网", modifier = Modifier.fillMaxWidth()) { model.enableNetwork() }
             }
             if (model.address.isNotBlank() && attempt == null) {
                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
@@ -344,20 +450,33 @@ private enum class Catalog(val label: String, val path: String, val kind: String
 }
 
 internal data class Choice(val id: String, val label: String, val item: JSONObject)
-internal data class Editor(val kind: String, val original: JSONObject? = null, val batch: List<JSONObject> = emptyList())
+internal data class ProductionEditor(val issueId: String = "", val number: String = "", val item: JSONObject? = null, val warehouse: Choice? = null)
+internal data class Editor(val kind: String, val original: JSONObject? = null, val batch: List<JSONObject> = emptyList(),
+    val offline: OfflineOrder? = null, val production: ProductionEditor? = null)
+internal val itemKinds = mapOf("goods" to "普通商品", "material" to "原材料", "finished" to "成品")
+internal fun JSONObject.isProduction() = optString("productionOutputSkuId").isNotBlank() || optString("productionIssueId").isNotBlank()
+internal fun JSONObject.documentLabel() = when {
+    optString("productionOutputSkuId").isNotBlank() || optString("purpose") == "production_issue" -> "生产领料"
+    optString("productionIssueId").isNotBlank() || optString("purpose") == "production_output" -> "完工入库"
+    else -> types[optString("type")].orEmpty()
+}
 internal val types = mapOf("receipt" to "入库", "shipment" to "出库", "reversal" to "冲销")
+
+private data class DocumentTarget(val id: String, val payments: Boolean = false)
 
 @Composable
 private fun Workbench(model: WorkspaceModel, session: Session) {
+    val sync by model.api.syncStatus.collectAsState()
+    var syncOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(Tab.OVERVIEW) }
     var filter by remember { mutableStateOf<Choice?>(null) }
     var selectWarehouse by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<Editor?>(null) }
-    var detail by remember { mutableStateOf<String?>(null) }
-    var makingStatement by remember { mutableStateOf(false) }
+    var detail by remember { mutableStateOf<DocumentTarget?>(null) }
     var settlementScope by remember { mutableStateOf<SettlementScope?>(null) }
-    var payments by remember { mutableStateOf(false) }
+    var finance by remember { mutableStateOf(FinanceSelection(FinanceScreen.Report)) }
+    val financeFilters = remember { mutableMapOf<FinanceScreen, FinanceSelection>() }
     var revision by remember { mutableStateOf(0) }
     var notice by remember { mutableStateOf("") }
     var preferences by remember { mutableStateOf<Preferences?>(null) }
@@ -367,7 +486,6 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     var productDetails by remember { mutableStateOf<JSONObject?>(null) }
     val effectiveWarehouse = session.warehouseId.ifEmpty { filter?.id.orEmpty() }
-    var settlement by remember { mutableStateOf<Choice?>(null) }
     val expired: (Throwable) -> Unit = { if (it is ApiFailure && it.status == 401) model.signedOut() }
     LaunchedEffect(effectiveWarehouse) {
         if (session.warehouseId.isNotBlank()) {
@@ -381,11 +499,18 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             }
         }
     }
+    LaunchedEffect(sync.cursor) { if (sync.cursor.isNotEmpty()) revision++ }
     fun select(next: Tab) {
         tab = next
-        settlement = null
-        payments = false
         notice = ""
+    }
+    fun openFinance(selection: FinanceSelection) {
+        tab = Tab.FINANCE
+        finance = selection
+        notice = ""
+    }
+    fun selectFinance(screen: FinanceScreen) {
+        if (screen != finance.screen) openFinance(financeFilters[screen] ?: FinanceSelection(screen))
     }
     val page: @Composable ColumnScope.() -> Unit = {
         if (tab != Tab.CATALOG) {
@@ -401,20 +526,17 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
         }
         when (tab) {
             Tab.OVERVIEW -> {
-                if (session.canPost) PostingActions { editor = Editor(it) }
-                Overview(model.api, effectiveWarehouse, revision, expired)
-                SectionTitle("近期库存单据")
-                Records(model.api, "/documents", effectiveWarehouse, revision, expired, compact = true) { detail = it.getString("id") }
+                if (session.canPost) PostingActions { editor = it }
+                WorkbenchOverview(model.api, effectiveWarehouse, revision, expired, ::openFinance,
+                    inventory = { select(Tab.INVENTORY) }, documents = { select(Tab.DOCUMENTS) }) { detail = DocumentTarget(it) }
             }
-            Tab.INVENTORY, Tab.DOCUMENTS -> {
-                if (tab == Tab.DOCUMENTS && session.canPost) PostingActions { editor = Editor(it) }
-                key(tab, settlement?.id) {
-                    Records(model.api, tab.path, effectiveWarehouse, revision, expired,
-                        ship = if (tab == Tab.INVENTORY && session.canPost) {
-                            { items -> editor = Editor("shipment", batch = items) }
-                        } else null) { row -> detail = if (tab == Tab.INVENTORY) row.getString("receiptId") else row.getString("id") }
-                }
-            }
+            Tab.INVENTORY -> Records(model.api, "/inventory", effectiveWarehouse, revision, expired,
+                newShipment = if (session.canPost) { { editor = Editor("shipment") } } else null,
+                ship = if (session.canPost) { { items -> editor = Editor("shipment", batch = items) } } else null,
+                openDocument = { detail = DocumentTarget(it) }) {}
+            Tab.DOCUMENTS -> DocumentRegister(model.api, effectiveWarehouse, revision, expired,
+                create = if (session.canPost) { { editor = it } } else null,
+                open = { detail = DocumentTarget(it) })
             Tab.CATALOG -> {
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     Catalog.entries.forEachIndexed { index, next ->
@@ -437,34 +559,17 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
                 }
                 key(catalog) {
                     Records(model.api, catalog.path, if (catalog == Catalog.PRODUCTS) "" else effectiveWarehouse, revision, expired,
-                        editableSuppliers = session.isAdmin, settle = { row -> settlement = row.choice(); payments = true; tab = Tab.FINANCE }) { row ->
+                        editableSuppliers = session.isAdmin, settle = { row -> openFinance(FinanceSelection(FinanceScreen.Settlements, supplier = row.choice())) }) { row ->
                         if (session.isAdmin) editor = Editor(catalog.kind, row)
                         else if (catalog == Catalog.PRODUCTS) productDetails = row
                     }
                 }
             }
-            Tab.FINANCE -> {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    listOf("财务概览", "供应商结算").forEachIndexed { index, label ->
-                        SegmentedButton(
-                            selected = payments == (index == 1), onClick = { payments = index == 1 },
-                            shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {},
-                        ) { Text(label) }
-                    }
-                }
-                if (payments && session.isAdmin) {
-                    Action("登记供应商付款", primary = true, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Plus) {
-                        settlementScope = SettlementScope(settlement)
-                    }
-                }
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
-                    SelectionRow("供应商入库汇总", "制单与打印", WorkspaceGlyph.Document) { makingStatement = true }
-                }
-                if (payments) key(settlement?.id) {
-                    Records(model.api, "/documents", effectiveWarehouse, revision, expired, initialSupplier = settlement, finance = true) {
-                        detail = it.getString("id")
-                    }
-                } else FinanceView(model.api, effectiveWarehouse, revision, expired)
+            Tab.FINANCE -> key(finance, effectiveWarehouse) {
+                val pay: ((SettlementScope) -> Unit)? = if (session.isAdmin) { { settlementScope = it } } else null
+                FinanceWorkspace(model.api, effectiveWarehouse, revision, expired, finance, ::openFinance, pay,
+                    rememberFilters = { financeFilters[it.screen] = it },
+                    open = { id, settlement -> detail = DocumentTarget(id, settlement) })
             }
         }
     }
@@ -507,7 +612,7 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             var headerHeight by remember { mutableStateOf(70.dp) }
             var tabsHeight by remember { mutableStateOf(74.dp) }
             val density = LocalDensity.current
-            val scroll = key(tab) { rememberScrollState() }
+            val scroll = key(tab, finance.screen) { rememberScrollState() }
             val scrollLayer = if (backdrop != null) Modifier.drawWithContent {
                 backdrop.record { this@drawWithContent.drawContent() }
                 drawLayer(backdrop)
@@ -523,27 +628,35 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
                 Box(Modifier.align(Alignment.TopCenter).widthIn(max = 820.dp).fillMaxWidth()
                     .onSizeChanged { headerHeight = with(density) { it.height.toDp() } }
                     .padding(horizontal = 12.dp, vertical = 7.dp)) {
-                    Row(Modifier.fillMaxWidth().glass(backdrop) { origin }.heightIn(min = 56.dp)
-                        .padding(horizontal = 10.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (!wide) IconButton(onClick = { scope.launch { drawer.open() } },
-                            modifier = Modifier.semantics { contentDescription = "打开工作区菜单" }) {
-                            WorkspaceIcon(WorkspaceGlyph.Menu, MaterialTheme.colorScheme.onSurface)
-                        }
-                        if (model.updates.available != null) {
-                            IconButton(onClick = { preferences = Preferences.About },
-                                modifier = Modifier.semantics { contentDescription = "查看应用更新" }) {
-                                Box {
-                                    WorkspaceIcon(WorkspaceGlyph.Bell, MaterialTheme.colorScheme.primary)
-                                    Box(Modifier.align(Alignment.TopEnd).size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.error))
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Row(Modifier.fillMaxWidth().glass(backdrop) { origin }.heightIn(min = 56.dp)
+                            .padding(horizontal = 10.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (!wide) IconButton(onClick = { scope.launch { drawer.open() } },
+                                modifier = Modifier.semantics { contentDescription = "打开工作区菜单" }) {
+                                WorkspaceIcon(WorkspaceGlyph.Menu, MaterialTheme.colorScheme.onSurface)
+                            }
+                            if (model.updates.available != null) {
+                                IconButton(onClick = { preferences = Preferences.About },
+                                    modifier = Modifier.semantics { contentDescription = "查看应用更新" }) {
+                                    Box {
+                                        WorkspaceIcon(WorkspaceGlyph.Bell, MaterialTheme.colorScheme.primary)
+                                        Box(Modifier.align(Alignment.TopEnd).size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.error))
+                                    }
                                 }
                             }
+                            TextButton(onClick = { syncOpen = true }) {
+                                Text(if (sync.orders.isNotEmpty()) "同步 ${sync.orders.size}" else if (sync.online) "同步" else "离线")
+                            }
+                            Column(Modifier.weight(1f).padding(start = if (wide) 8.dp else 0.dp)) {
+                                Text(tab.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold)
+                                Text(session.organization, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
-                        Column(Modifier.weight(1f).padding(start = if (wide) 8.dp else 0.dp)) {
-                            Text(tab.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold)
-                            Text(session.organization, style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (tab == Tab.FINANCE) {
+                            FinanceTabs(finance.screen, Modifier.fillMaxWidth().glass(backdrop) { origin }, ::selectFinance)
                         }
                     }
                 }
@@ -573,6 +686,36 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
         }
     }
 
+    if (syncOpen) Popup("数据同步", close = { syncOpen = false }) {
+        Text(if (sync.time.isEmpty()) "尚未下载工作区" else "上次同步 ${sync.time}")
+        if (sync.issue.isNotEmpty()) Text(sync.issue)
+        Action("立即同步") { model.connectionChanged() }
+        sync.orders.forEach { order ->
+            val label = order.number.ifEmpty { types[order.draft.optString("type")].orEmpty() + "草稿" }
+            val state = when (order.state) { "draft" -> "草稿"; "blocked", "review" -> "待处理"; "accepted" -> "已接收"; else -> "待同步" }
+            Text("$label · $state", fontWeight = FontWeight.SemiBold)
+            if (order.note.isNotEmpty()) Text(order.note)
+            val product = order.draft.optJSONObject("output")?.optJSONObject("item")
+            if (order.state in setOf("pending", "sending", "accepted") && order.draft.optString("type") == "shipment" &&
+                order.draft.has("work") && product != null) {
+                Action("登记完工") {
+                    val selected = order.draft.optJSONObject("warehouse")?.let { Choice(it.getString("id"), it.getString("label"), it.getJSONObject("item")) }
+                    editor = Editor("receipt", production = ProductionEditor(order.id, order.number, product, selected))
+                    syncOpen = false
+                }
+            }
+            if (order.state in setOf("draft", "blocked", "review")) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action("继续编辑") {
+                        editor = Editor(order.draft.optString("type", order.payload.optString("type")), offline = order)
+                        syncOpen = false
+                    }
+                    Action("移除本机记录") { scope.launch { model.api.deleteDraftAsync(order.id) } }
+                }
+            }
+        }
+    }
+
     if (selectWarehouse) {
         Popup("当前仓库", close = { selectWarehouse = false }) {
             if (session.warehouseId.isBlank()) SelectionRow("查看全部仓库", glyph = WorkspaceGlyph.Stock) {
@@ -592,8 +735,6 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             row.customFields().forEach { Text("${it.name} · ${it.displayValue}") }
         }
     }
-    if (makingStatement) StatementPopup(model.api, effectiveWarehouse, settlement, expired,
-        pay = if (session.isAdmin) { limits -> makingStatement = false; settlementScope = limits } else null) { makingStatement = false }
     settlementScope?.let { limits ->
         SettlementPopup(model.api, effectiveWarehouse, limits, expired, close = { settlementScope = null }) { result ->
             settlementScope = null
@@ -601,8 +742,13 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
             revision++
         }
     }
-    detail?.let { id ->
-        DocumentPopup(model.api, id, session, { detail = null; revision++ }, { detail = it }, expired, finance = tab == Tab.FINANCE) { document ->
+    detail?.let { target ->
+        DocumentPopup(model.api, target.id, session, { detail = null; revision++ }, { detail = target.copy(id = it) }, expired,
+            finance = target.payments, finish = { document ->
+                detail = null
+                editor = Editor("receipt", production = ProductionEditor(document.getString("id"), document.getString("number"),
+                    document.getJSONObject("productionItem"), Choice(document.getString("warehouseId"), document.getString("warehouse"), document)))
+            }) { document ->
             detail = null
             editor = Editor("reversal", document)
         }
@@ -611,7 +757,12 @@ private fun Workbench(model: WorkspaceModel, session: Session) {
         EditorPopup(model.api, selected, filter, effectiveWarehouse, { editor = null }, expired) { result ->
             editor = null
             revision++
-            val label = if (selected.kind in types) "已过账" else "已保存"
+            val label = when {
+                result.optString("issue").isNotBlank() -> "待处理"
+                result.optBoolean("pending") -> "已保存，等待过账"
+                selected.kind in types -> "已过账"
+                else -> "已保存"
+            }
             notice = result.optString("number").takeIf { it.isNotBlank() }?.let { "$label · $it" } ?: label
             tab = if (selected.kind in setOf("product", "warehouse", "supplier")) Tab.CATALOG else Tab.DOCUMENTS
         }
@@ -707,60 +858,69 @@ private fun ConnectionPopup(model: WorkspaceModel, close: () -> Unit, saved: () 
 }
 
 @Composable
-private fun PostingActions(open: (String) -> Unit) {
+private fun PostingActions(open: (Editor) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Action("新建入库", primary = true, modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Receive) { open("receipt") }
-        Action("新建出库", modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Ship) { open("shipment") }
+        Action("新建入库", primary = true, modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Receive) { open(Editor("receipt")) }
+        Action("新建出库", modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Ship) { open(Editor("shipment")) }
+        Action("生产领料", modifier = Modifier.weight(1f)) { open(Editor("shipment", production = ProductionEditor())) }
+    }
+}
+
+private val documentRegisters = mapOf("" to "全部", "receipt" to "入库", "shipment" to "出库", "production" to "生产", "reversal" to "冲销")
+
+@Composable
+private fun DocumentRegister(api: SwiftApi, warehouse: String, revision: Int, expired: (Throwable) -> Unit,
+    create: ((Editor) -> Unit)?, open: (String) -> Unit) {
+    var register by remember { mutableStateOf("") }
+    SectionTitle("出入库单据")
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        documentRegisters.entries.forEachIndexed { index, (id, label) ->
+            SegmentedButton(selected = register == id, onClick = { register = id },
+                shape = SegmentedButtonDefaults.itemShape(index, documentRegisters.size), icon = {}) {
+                Text(label)
+            }
+        }
+    }
+    if (create != null) when (register) {
+        "" -> PostingActions(create)
+        "receipt" -> Action("新建入库", primary = true, modifier = Modifier.fillMaxWidth()) { create(Editor("receipt")) }
+        "shipment" -> Action("新建出库", primary = true, modifier = Modifier.fillMaxWidth()) { create(Editor("shipment")) }
+        "production" -> Action("生产领料", primary = true, modifier = Modifier.fillMaxWidth()) { create(Editor("shipment", production = ProductionEditor())) }
+    }
+    key(register) {
+        Records(api, "/documents", warehouse, revision, expired, register = register) { open(it.getString("id")) }
     }
 }
 
 @Composable
-private fun Overview(api: SwiftApi, warehouse: String, revision: Int, expired: (Throwable) -> Unit) {
-    var data by remember { mutableStateOf<JSONObject?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableStateOf(0) }
-    LaunchedEffect(warehouse, revision, reload) {
-        error = null
-        data = null
-        try {
-            data = api.summary(warehouse)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            expired(failure)
-            error = failure.displayMessage()
+private fun DocumentRecord(row: JSONObject, batch: JSONObject? = null, open: () -> Unit) {
+    Card(Modifier.clickable(role = Role.Button, onClick = open)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("${row.optString("number")} · ${row.documentLabel()}", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+            Text(if (row.optString("reversedById").isEmpty()) "已过账" else "已冲销",
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
-    }
-    Card {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("库存概况", Modifier.weight(1f), fontWeight = FontWeight.Bold)
-            Action("刷新") { reload++ }
+        val lines = row.objects("lines").filter { line ->
+            if (batch == null) true
+            else if (line.optString("batchId").isNotEmpty()) line.optString("batchId") == batch.optString("batchId")
+            else line.optString("skuId") == batch.optString("skuId") && line.optString("batchNumber") == batch.optString("batchNumber")
         }
-        ErrorBanner(error)
-        if (data == null && error == null) Text("正在加载…")
-        data?.let { result ->
-            listOf("products" to "商品 SKU", "warehouses" to "仓库", "stocked" to "有库存记录", "today" to "今日过账")
-                .chunked(2).forEach { group ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        group.forEach { (key, label) ->
-                            Surface(Modifier.weight(1f), shape = RoundedCornerShape(11.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                Column(Modifier.padding(11.dp)) {
-                                    Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text(result.optInt(key).toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
+        lines.firstOrNull()?.let { line ->
+            val quantity = if (batch == null) "" else " · ${line.optString("quantity")} ${line.optString("unit")}"
+            Text(line.optString("name") + if (lines.size > 1) " · 共 ${lines.size} 项" else quantity)
         }
+        Text(listOf(row.optString("businessDate"), row.optString("warehouse"), row.optString("supplier"))
+            .filter(String::isNotEmpty).joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        row.showPresent(if (row.isProduction()) "productionCost" to "生产成本（CNY）" else "amount" to "金额（CNY）")
     }
 }
 
 @Composable
 private fun Records(
     api: SwiftApi, path: String, warehouse: String, revision: Int, expired: (Throwable) -> Unit,
-    compact: Boolean = false, editableSuppliers: Boolean = false, initialSupplier: Choice? = null, finance: Boolean = false,
-    ship: ((List<JSONObject>) -> Unit)? = null, settle: ((JSONObject) -> Unit)? = null, open: (JSONObject) -> Unit,
+    editableSuppliers: Boolean = false, register: String = "", newShipment: (() -> Unit)? = null,
+    ship: ((List<JSONObject>) -> Unit)? = null, settle: ((JSONObject) -> Unit)? = null, openDocument: ((String) -> Unit)? = null, open: (JSONObject) -> Unit,
 ) {
     var search by remember(path, warehouse) { mutableStateOf("") }
     var cursors by remember(path, warehouse) { mutableStateOf(listOf("")) }
@@ -769,9 +929,11 @@ private fun Records(
     var reload by remember { mutableStateOf(0) }
     var from by remember(path, warehouse) { mutableStateOf("") }
     var to by remember(path, warehouse) { mutableStateOf("") }
-    var type by remember(path, warehouse) { mutableStateOf(if (finance) "receipt" else "") }
-    var supplier by remember(path, warehouse) { mutableStateOf(initialSupplier) }
+    var status by remember(path, warehouse) { mutableStateOf("") }
+    var valuation by remember(path, warehouse) { mutableStateOf("") }
+    var supplier by remember(path, warehouse) { mutableStateOf<Choice?>(null) }
     var sku by remember(path, warehouse) { mutableStateOf<Choice?>(null) }
+    var itemKind by remember(path, warehouse) { mutableStateOf("") }
     var chooseSku by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var selecting by remember { mutableStateOf(false) }
@@ -787,18 +949,46 @@ private fun Records(
         }
     }
     var chooseSupplier by remember { mutableStateOf(false) }
-    var unpaid by remember(path, warehouse) { mutableStateOf(finance || initialSupplier != null) }
+    var unpaid by remember(path, warehouse) { mutableStateOf(false) }
+    val inventoryFilters = mapOf("skuId" to sku?.id.orEmpty(), "supplierId" to supplier?.id.orEmpty(), "itemKind" to itemKind, "valuation" to valuation)
+    fun shipBatches(batches: List<JSONObject>?) {
+        scope.launch {
+            selecting = true
+            try {
+                if (batches != null && batches.map { it.getString("warehouseId") }.distinct().size != 1) {
+                    selectionProblem = "请选择同一仓库的批次"
+                    return@launch
+                }
+                val sources = mutableListOf<JSONObject>()
+                for (batch in batches ?: listOf(null)) {
+                    val result = api.list(path, search, warehouse = batch?.getString("warehouseId") ?: warehouse, limit = 50,
+                        filters = inventoryFilters + ("batchId" to batch?.getString("batchId").orEmpty()))
+                    if (result.next.isNotEmpty() || sources.size + result.items.size > 50) {
+                        selectionProblem = "单据最多 50 条入库来源，请缩小筛选范围"
+                        return@launch
+                    }
+                    sources.addAll(result.items)
+                }
+                startShipment(sources)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                expired(failure)
+                selectionProblem = failure.displayMessage()
+            } finally { selecting = false }
+        }
+    }
     var filtersOpen by remember(path) { mutableStateOf(false) }
-    LaunchedEffect(path, warehouse, search, cursors, revision, reload, compact, from, to, type, supplier, sku, unpaid) {
+    LaunchedEffect(path, warehouse, search, cursors, revision, reload, from, to, register, status, supplier, sku, unpaid, itemKind, valuation) {
         selected = emptySet()
         selectionProblem = null
         records = null
         problem = null
         delay(150)
         try {
-            records = api.list(path, search, cursors.last(), warehouse, limit = if (compact) 5 else 25,
-                filters = mapOf("from" to from, "to" to to, "type" to type,
-                    "supplierId" to supplier?.id.orEmpty(), "skuId" to sku?.id.orEmpty(), "withSupplier" to if (finance) "true" else "", "outstanding" to if (unpaid) "true" else ""))
+            records = api.list(path, search, cursors.last(), warehouse,
+                filters = inventoryFilters + mapOf("from" to from, "to" to to, "register" to register, "status" to status,
+                    "view" to if (path == "/inventory") "batches" else "", "outstanding" to if (unpaid) "true" else ""))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -806,51 +996,57 @@ private fun Records(
             problem = error.displayMessage()
         }
     }
-    if (!compact) {
-        Input(when (path) {
-            "/inventory" -> "搜索商品、供应商或批次"
-            "/documents" -> "搜索单据"
-            "/products" -> "搜索商品、SKU 或条码"
-            "/suppliers" -> "搜索供应商"
-            else -> "搜索仓库"
-        }, search, { search = it; cursors = listOf("") },
-            scanLimit = if (path == "/products" || path == "/inventory") 240 else null)
-        if (path in setOf("/documents", "/suppliers", "/inventory")) {
-            val filtered = from.isNotEmpty() || to.isNotEmpty() || type.isNotEmpty() && !finance || supplier != null || sku != null || unpaid
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action(if (filtersOpen) "收起筛选" else if (filtered) "筛选 · 已启用" else "筛选",
-                    modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Filter) { filtersOpen = !filtersOpen }
-                if (ship != null) Action(if (batchMode) "结束多选" else "批量出库", modifier = Modifier.weight(1f)) {
-                    batchMode = !batchMode
-                    selected = emptySet()
-                    selectionProblem = null
-                }
+    if (path == "/inventory") SectionTitle(if (batchMode) "选择出库批次" else "库存余额")
+    if (newShipment != null && !batchMode) {
+        Action("新建出库", primary = true, modifier = Modifier.fillMaxWidth(), onClick = newShipment)
+    }
+    Input(when (path) {
+        "/inventory" -> "搜索商品、批号、SN 或入库单号"
+        "/documents" -> "搜索单据"
+        "/products" -> "搜索商品、SKU 或条码"
+        "/suppliers" -> "搜索供应商"
+        else -> "搜索仓库"
+    }, search, { search = it; cursors = listOf("") },
+        scanLimit = if (path == "/products" || path == "/inventory") 240 else null)
+    if (path in setOf("/documents", "/suppliers", "/inventory")) {
+        val filtered = from.isNotEmpty() || to.isNotEmpty() || status.isNotEmpty() || valuation.isNotEmpty() || supplier != null || sku != null || itemKind.isNotEmpty() || unpaid
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(if (filtersOpen) "收起筛选" else if (filtered) "筛选 · 已启用" else "筛选",
+                modifier = Modifier.weight(1f), leadingIcon = WorkspaceGlyph.Filter) { filtersOpen = !filtersOpen }
+            if (ship != null) Action(if (batchMode) "返回库存余额" else "批量出库", modifier = Modifier.weight(1f)) {
+                batchMode = !batchMode
+                selected = emptySet()
+                selectionProblem = null
             }
         }
-        if (finance && !filtersOpen && (supplier != null || unpaid)) {
-            Text(listOfNotNull(supplier?.label, "仅待付款".takeIf { unpaid }).joinToString(" · "),
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+    if (filtersOpen) Card {
+        if (path != "/inventory") {
+            DateField("开始日期", from, asRow = true) { from = it; cursors = listOf("") }
+            DateField("结束日期", to, asRow = true) { to = it; cursors = listOf("") }
         }
-        if (filtersOpen) Card {
-            if (path != "/inventory") {
-                DateField("开始日期", from, asRow = true) { from = it; cursors = listOf("") }
-                DateField("结束日期", to, asRow = true) { to = it; cursors = listOf("") }
+        if (path == "/inventory") {
+            SelectionRow("商品", sku?.label ?: "全部商品") { chooseSku = true }
+            MenuField("商品用途", itemKind, mapOf("" to "全部") + itemKinds) { itemKind = it; cursors = listOf("") }
+            MenuField("来源计价", valuation, mapOf("" to "全部来源", "priced" to "已计价来源", "pending" to "待核算来源")) {
+                valuation = it; cursors = listOf("")
             }
-            if (path == "/inventory") SelectionRow("商品", sku?.label ?: "全部商品") { chooseSku = true }
-            if (path == "/documents" || path == "/inventory") {
-                SelectionRow("供应商", supplier?.label ?: "全部供应商") { chooseSupplier = true }
+        }
+        if (path == "/inventory" || path == "/documents" && register in setOf("", "receipt")) {
+            SelectionRow("供应商", supplier?.label ?: "全部供应商") { chooseSupplier = true }
+        }
+        if (path == "/documents" && register != "reversal") {
+            MenuField("状态", status, mapOf("" to "全部状态", "posted" to "已过账", "reversed" to "已冲销")) {
+                status = it; cursors = listOf("")
             }
-            if (path == "/documents") {
-                if (!finance) MenuField("单据类型", type, mapOf("" to "全部") + types) {
-                    type = it; cursors = listOf("")
-                }
+            if (register.isEmpty() || register == "receipt") {
                 GlassToggle("仅待付款", checked = unpaid) { unpaid = it; cursors = listOf("") }
             }
-            TextButton(onClick = {
-                search = ""; from = ""; to = ""; type = if (finance) "receipt" else ""
-                supplier = null; sku = null; unpaid = false; cursors = listOf("")
-            }) { Text("清除筛选") }
         }
+        TextButton(onClick = {
+            search = ""; from = ""; to = ""; status = ""; valuation = ""
+            supplier = null; sku = null; itemKind = ""; unpaid = false; cursors = listOf("")
+        }) { Text("清除筛选") }
     }
     if (problem != null) {
         ErrorBanner(problem)
@@ -866,23 +1062,11 @@ private fun Records(
             SectionTitle("批量出库")
             Action("出库所选（${selected.size}）", primary = true, modifier = Modifier.fillMaxWidth(),
                 enabled = selected.isNotEmpty() && !selecting) {
-                startShipment(records?.items.orEmpty().filter { it.getString("id") in selected })
+                shipBatches(records?.items.orEmpty().filter { it.getString("id") in selected })
             }
-            TextButton(enabled = !selecting && !records?.items.isNullOrEmpty(), onClick = {
-                scope.launch {
-                    selecting = true
-                    try {
-                        val result = api.list(path, search, warehouse = warehouse, limit = 50,
-                            filters = mapOf("skuId" to sku?.id.orEmpty(), "supplierId" to supplier?.id.orEmpty()))
-                        if (result.next.isNotEmpty()) selectionProblem = "单据最多 50 个批次，请缩小筛选范围"
-                        else startShipment(result.items)
-                    } catch (failure: Exception) {
-                        if (failure is CancellationException) throw failure
-                        expired(failure)
-                        selectionProblem = failure.displayMessage()
-                    } finally { selecting = false }
-                }
-            }) { Text(if (selecting) "正在读取库存…" else "按筛选结果出库") }
+            TextButton(enabled = !selecting && !records?.items.isNullOrEmpty(), onClick = { shipBatches(null) }) {
+                Text(if (selecting) "正在读取库存…" else "按筛选结果出库")
+            }
         }
     }
     if (chooseSku) Popup("选择商品", { chooseSku = false }) {
@@ -918,45 +1102,16 @@ private fun Records(
             }
         }
         stockDetail?.let { row ->
-            Popup(row.catalogName(), { stockDetail = null }, footer = {
-                if (ship != null) Action("出库", primary = true, modifier = Modifier.fillMaxWidth(), leadingIcon = WorkspaceGlyph.Ship) {
-                    stockDetail = null
-                    startShipment(listOf(row))
-                }
-            }) {
-                Card {
-                    Text("可用 ${row.optString("quantity")} ${row.optString("unit")}",
-                        style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                    row.showPresent("code" to "SKU", "warehouse" to "仓库", "receiptNumber" to "入库批次", "supplier" to "供应商",
-                        "serial" to row.optString("serialLabel").ifBlank { "SN" })
-                    Text(if (row.optBoolean("priced")) "库存金额 ${row.optString("stockValue")} CNY" else "待补价格")
-                }
-                row.customFields().forEach { Text("${it.name} · ${it.displayValue}") }
-                SelectionRow("查看入库单", glyph = WorkspaceGlyph.Document) { stockDetail = null; open(row) }
-                if (ship != null && row.optString("serial").isNotEmpty()) {
-                    val related = items.filter {
-                        it.optString("skuId") == row.optString("skuId") && it.optString("warehouseId") == row.optString("warehouseId")
-                    }
-                    if (related.size > 1) TextButton(onClick = {
-                        selected = related.map { it.getString("id") }.toSet()
-                        batchMode = true
-                        stockDetail = null
-                    }) { Text("选中本页同商品（${related.size} 件）") }
-                }
-            }
+            InventoryBatch(api, row, revision, expired, { stockDetail = null },
+                open = { id -> stockDetail = null; openDocument?.invoke(id) },
+                ship = if (ship != null) { source -> stockDetail = null; startShipment(listOf(source)) } else null)
         }
+    } else if (path == "/documents") records?.items?.forEach { row ->
+        DocumentRecord(row) { open(row) }
     } else records?.items?.forEach { row ->
-        Card(if (path in setOf("/documents", "/products") || path in setOf("/suppliers", "/warehouses") && editableSuppliers)
+        Card(if (path == "/products" || path in setOf("/suppliers", "/warehouses") && editableSuppliers)
             Modifier.clickable(role = Role.Button) { open(row) } else Modifier) {
             when (path) {
-                "/documents" -> {
-                    Text("${row.optString("number")} · ${types[row.optString("type")]}", fontWeight = FontWeight.Bold)
-                    val lines = row.objects("lines")
-                    Text(lines.firstOrNull()?.optString("name").orEmpty() + if (lines.size > 1) " · 共 ${lines.size} 项" else "")
-                    Text("${row.optString("warehouse")}  ${row.optString("businessDate")}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    row.showPresent("supplier" to "供应商", "amount" to "金额（CNY）")
-                    if (finance) row.showPresent("paid" to "已付", "outstanding" to "未付")
-                }
                 "/suppliers" -> {
                     Text(row.optString("name"), fontWeight = FontWeight.Bold)
                     row.showPresent("code" to "编码", "contact" to "联系人", "phone" to "电话", "note" to "备注", "outstanding" to "当前未付（CNY）")
@@ -965,6 +1120,7 @@ private fun Records(
                 }
                 else -> {
                     Text(row.optString("name"), fontWeight = FontWeight.Bold)
+                    if (path == "/products") itemKinds[row.optString("kind")]?.let { Text(it) }
                     row.showPresent("specification" to "规格", "address" to "地址", "barcode" to "商品条码")
                     Text(listOf(row.optString("code"), row.optString("unit"))
                         .filter(String::isNotEmpty).joinToString(" · "))
@@ -973,7 +1129,7 @@ private fun Records(
             }
         }
     }
-    if (!compact && (cursors.size > 1 || records?.next?.isNotEmpty() == true)) {
+    if (cursors.size > 1 || records?.next?.isNotEmpty() == true) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Action("上一页", enabled = cursors.size > 1 && records != null) { cursors = cursors.dropLast(1) }
             Action("下一页", enabled = records?.next?.isNotEmpty() == true) { records?.next?.let { cursors += it } }
@@ -982,7 +1138,8 @@ private fun Records(
 }
 
 private fun JSONObject.inventorySubtitle() =
-    listOf(optString("warehouse"), optString("serial").ifEmpty { optString("receiptNumber") })
+    listOf(optString("warehouse"), optString("batchNumber"),
+        optString("receiptNumber").ifEmpty { "${optInt("receiptCount")} 张入库单" })
         .filter(String::isNotBlank).joinToString(" · ")
 
 internal fun JSONObject.choice() = Choice(getString("id"), optString("name"), this)
@@ -991,35 +1148,111 @@ internal fun JSONObject.catalogName(): String =
     optString("specification").let { if (it.isEmpty()) getString("name") else "${getString("name")}（$it）" }
 
 @Composable
+private fun InventoryBatch(api: SwiftApi, batch: JSONObject, revision: Int, expired: (Throwable) -> Unit,
+    close: () -> Unit, open: (String) -> Unit, ship: ((JSONObject) -> Unit)?) {
+    var history by remember { mutableStateOf(false) }
+    var cursors by remember { mutableStateOf(listOf("")) }
+    var page by remember { mutableStateOf<Listing?>(null) }
+    var balance by remember { mutableStateOf<JSONObject?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var retry by remember { mutableIntStateOf(0) }
+    val warehouse = batch.getString("warehouseId")
+    val batchId = batch.getString("batchId")
+    LaunchedEffect(revision, retry) {
+        try {
+            balance = api.list("/inventory", warehouse = warehouse, filters = mapOf("batchId" to batchId, "view" to "batches"))
+                .items.firstOrNull() ?: JSONObject().put("quantity", "0").put("stockValue", "0.00")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            expired(failure)
+        }
+    }
+    LaunchedEffect(history, cursors, revision, retry) {
+        error = null
+        page = null
+        try {
+            val filters = if (history) mapOf("batchId" to batchId, "skuId" to batch.getString("skuId"), "batchNumber" to batch.getString("batchNumber"))
+                else mapOf("batchId" to batchId)
+            page = api.list(if (history) "/documents" else "/inventory", cursor = cursors.last(), warehouse = warehouse, filters = filters)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            expired(failure)
+            error = failure.displayMessage()
+        }
+    }
+    Popup(batch.catalogName() + " · " + batch.getString("batchNumber"), close, width = 780, page = true) {
+        Card {
+            Text(batch.getString("warehouse"), fontWeight = FontWeight.SemiBold)
+            balance?.let {
+                Text("可用 ${it.getString("quantity")} ${batch.optString("unit")}")
+                Text("已计价金额 ¥${it.getString("stockValue")}")
+            }
+        }
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            listOf("入库来源", "出入库记录").forEachIndexed { index, label ->
+                SegmentedButton(selected = history == (index == 1), onClick = { history = index == 1; cursors = listOf("") },
+                    shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {}) { Text(label) }
+            }
+        }
+        if (error != null) {
+            ErrorBanner(error)
+            Action("重试") { retry++ }
+        } else if (page == null) Text("正在加载…")
+        else if (page?.items.isNullOrEmpty()) Text(if (history) "暂无出入库记录" else "此批次暂无可用来源")
+        page?.items?.forEach { row ->
+            if (history) DocumentRecord(row, batch) { open(row.getString("id")) }
+            else Card {
+                SelectionRow("入库单 ${row.optString("receiptNumber")}", row.optString("businessDate"), WorkspaceGlyph.Document) { open(row.getString("receiptId")) }
+                row.showPresent("supplier" to "供应商", "serial" to row.optString("serialLabel"), "quantity" to "可用量")
+                Text(if (row.optBoolean("priced")) "库存金额 ¥${row.optString("stockValue")}" else "待核算成本")
+                if (row.optString("productionIssueId").isNotEmpty()) {
+                    Action("生产单 ${row.optString("productionIssueNumber")}") { open(row.getString("productionIssueId")) }
+                }
+                ship?.let { action -> Action("出库此来源") { action(row) } }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (cursors.size > 1) Action("上一页", enabled = page != null) { cursors = cursors.dropLast(1) }
+            page?.next?.takeIf(String::isNotEmpty)?.let { next -> Action("下一页") { cursors += next } }
+        }
+    }
+}
+
+@Composable
 internal fun Popup(
     title: String, close: () -> Unit, locked: Boolean = false, width: Int = 480,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     back: Pair<String, () -> Unit>? = null,
+    page: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Each dialog step owns its window and scroll state. The caller keeps the draft.
     key(title) {
         Dialog(onDismissRequest = {},
             properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
-            Surface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp).widthIn(max = width.dp).fillMaxWidth().imePadding().appear(Unit, dialog = true),
-                shape = RoundedCornerShape(26.dp), color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                    Row(Modifier.fillMaxWidth().glass().padding(horizontal = 9.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (back != null) {
-                            IconButton(onClick = back.second, enabled = !locked, modifier = Modifier.semantics { contentDescription = back.first }) {
-                                Box(Modifier.rotate(180f)) { WorkspaceIcon(WorkspaceGlyph.Chevron, MaterialTheme.colorScheme.onSurface) }
+            val frame = if (page) Modifier.fillMaxSize() else Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
+                .widthIn(max = width.dp).fillMaxWidth().appear(Unit, dialog = true)
+            Surface(frame.imePadding(), shape = RoundedCornerShape(if (page) 0.dp else 26.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = if (page) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = width.dp).fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                        Row(Modifier.fillMaxWidth().glass().padding(horizontal = 9.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (back != null) {
+                                IconButton(onClick = back.second, enabled = !locked, modifier = Modifier.semantics { contentDescription = back.first }) {
+                                    Box(Modifier.rotate(180f)) { WorkspaceIcon(WorkspaceGlyph.Chevron, MaterialTheme.colorScheme.onSurface) }
+                                }
                             }
+                            Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            TextButton(onClick = close, enabled = !locked) { Text(if (page) "返回" else "关闭") }
                         }
-                        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        TextButton(onClick = close, enabled = !locked) { Text("关闭") }
-                    }
-                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(11.dp), content = content)
-                    if (footer != null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        footer(this)
+                        Column(Modifier.weight(1f, fill = page).fillMaxWidth().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(11.dp), content = content)
+                        if (footer != null) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            footer(this)
+                        }
                     }
                 }
             }
@@ -1030,18 +1263,18 @@ internal fun Popup(
 @Composable
 internal fun ChoiceList(
     api: SwiftApi, path: String, warehouse: String, expired: (Throwable) -> Unit,
-    barcode: String = "", chooseGroup: ((List<JSONObject>) -> Unit)? = null, choose: (Choice) -> Unit,
+    barcode: String = "", itemKind: String = "", chooseGroup: ((List<JSONObject>) -> Unit)? = null, choose: (Choice) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     var cursor by remember { mutableStateOf("") }
     var page by remember { mutableStateOf<Listing?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(path, warehouse, query, cursor, barcode) {
+    LaunchedEffect(path, warehouse, query, cursor, barcode, itemKind) {
         page = null
         problem = null
         delay(150)
         try {
-            page = api.list(path, query, cursor, warehouse, filters = mapOf("barcode" to barcode))
+            page = api.list(path, query, cursor, warehouse, filters = mapOf("barcode" to barcode, "itemKind" to itemKind))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -1057,9 +1290,9 @@ internal fun ChoiceList(
     }
     if (chooseGroup != null) {
         page?.items.orEmpty().filter { it.optString("serial").isNotEmpty() }
-            .groupBy { it.getString("warehouseId") to it.getString("skuId") }.values.filter { it.size > 1 }.forEach { group ->
+            .groupBy { it.getString("warehouseId") to it.getString("batchId") }.values.filter { it.size > 1 }.forEach { group ->
                 val first = group.first()
-                Action("添加本页 ${first.getString("name")} · ${first.getString("warehouse")} · ${group.size} 件") { chooseGroup(group) }
+                Action("添加本页 ${first.getString("name")} · ${first.getString("batchNumber")} · ${group.size} 件") { chooseGroup(group) }
             }
     }
     page?.items?.forEach { item ->
@@ -1067,7 +1300,7 @@ internal fun ChoiceList(
         val secondary = when (path) {
             "/products" -> listOf(item.optString("specification"), item.optString("barcode").ifEmpty { item.optString("productBarcode") }, item.optString("unit"))
             "/suppliers" -> listOf(item.optString("contact"), item.optString("phone"))
-            "/inventory" -> listOf(item.optString("specification"), item.optString("serial").ifEmpty { item.optString("receiptNumber") },
+            "/inventory" -> listOf(item.optString("specification"), item.optString("batchNumber"), item.optString("receiptNumber"), item.optString("serial"),
                 "可用 ${item.optString("quantity")} ${item.optString("unit")}")
             else -> listOf(item.optString("address"))
         }.filter(String::isNotEmpty).joinToString("　")
@@ -1090,7 +1323,7 @@ internal fun ChoiceList(
 @Composable
 private fun DocumentPopup(
     api: SwiftApi, id: String, session: Session, close: () -> Unit, jump: (String) -> Unit,
-    expired: (Throwable) -> Unit, finance: Boolean, reverse: (JSONObject) -> Unit,
+    expired: (Throwable) -> Unit, finance: Boolean, finish: (JSONObject) -> Unit, reverse: (JSONObject) -> Unit,
 ) {
     var document by remember(id) { mutableStateOf<JSONObject?>(null) }
     var error by remember(id) { mutableStateOf<String?>(null) }
@@ -1120,16 +1353,18 @@ private fun DocumentPopup(
         PrintPreview(printable, paper) { preview = null }
         return
     }
-    Popup(document?.optString("number") ?: "库存单据", close, locked = printBusy || saving || paying, width = 860) {
+    Popup(document?.optString("number") ?: "库存单据", close, locked = printBusy || saving || paying, width = 860, page = true) {
         ErrorBanner(error)
         if (document == null && error == null) Text("正在加载…")
         document?.let { row ->
             val reversing = row.optString("reversesId")
             val reversed = row.optString("reversedById")
             Card {
-                Text("${types[row.optString("type")]} · ${if (reversed.isNotEmpty()) "已冲销" else "已过账"}", fontWeight = FontWeight.Bold)
+                Text("${row.documentLabel()} · ${if (reversed.isNotEmpty()) "已冲销" else "已过账"}", fontWeight = FontWeight.Bold)
                 Text("${row.optString("businessDate")} · ${row.optString("warehouse")} · 经办 ${row.optString("actor")}")
-                row.showPresent("supplier" to "供应商", "dueDate" to "付款到期日", "amount" to "单据金额（CNY）", "note" to "备注")
+                row.showPresent("supplier" to "供应商", "dueDate" to "付款到期日", "amount" to "单据金额（CNY）", "note" to "备注", "processingCost" to "加工费（CNY）")
+                if (row.isProduction()) Text("生产成本 · ${row.optString("productionCost").ifBlank { "待核算" }}")
+                row.optJSONObject("productionItem")?.let { Text("成品 · ${it.catalogName()}") }
             }
             if (edit) {
                 DocumentAmendment(api, row, expired, close = { edit = false }, lock = { saving = it }) {
@@ -1142,14 +1377,22 @@ private fun DocumentPopup(
                 }
                 row.objects("lines").forEach { line -> Card {
                     Text("${line.optString("name")} · ${line.optString("code")}", fontWeight = FontWeight.Bold)
-                    Text("${line.optString("quantity")} ${line.optString("unit")} · 单价 ${line.optString("unitPrice").ifBlank { "待补" }}")
-                    line.showPresent("serial" to line.optString("serialLabel"), "amount" to "金额（CNY）", "balanceAfter" to "过账后批次余量", "sourceSupplier" to "来源供应商")
+                    Text("${line.optString("quantity")} ${line.optString("unit")}" +
+                        if (row.isProduction()) "" else " · 单价 ${line.optString("unitPrice").ifBlank { "待补" }}")
+                    line.showPresent("batchNumber" to "批次号", "serial" to line.optString("serialLabel"), "amount" to "金额（CNY）", "balanceAfter" to "过账后来源余量", "sourceSupplier" to "来源供应商")
                     line.customFields().filter { it.value.isNotEmpty() }.forEach { Text("${it.name} · ${it.displayValue}") }
                     val source = line.optString("sourceDocumentId")
                     if (source.isNotBlank()) Action("查看来源 ${line.optString("sourceNumber")}") { jump(source) }
                 } }
                 row.objects("relatedShipments").forEach {
                     Action("${it.optString("number")} · 关联出库${if (it.optBoolean("reversed")) "（已冲销）" else ""}") { jump(it.getString("id")) }
+                }
+                for ((idField, label) in listOf("productionIssueId" to "生产单", "productionReceiptId" to "完工入库")) {
+                    val id = row.optString(idField)
+                    if (id.isNotEmpty()) Action("$label ${row.optString(idField.removeSuffix("Id") + "Number")}") { jump(id) }
+                }
+                if (session.canPost && reversed.isEmpty() && row.has("productionItem") && row.optString("productionReceiptId").isEmpty()) {
+                    Action("完工入库", primary = true) { finish(row) }
                 }
                 if (reversing.isNotEmpty()) Action("查看原单") { jump(reversing) }
                 if (reversed.isNotEmpty()) Action("查看冲销单") { jump(reversed) }
@@ -1269,12 +1512,10 @@ private fun BusinessClock(api: SwiftApi, timezone: String) {
 }
 
 @Composable
-private fun StatementPopup(api: SwiftApi, warehouse: String, initial: Choice?, expired: (Throwable) -> Unit,
-                           pay: ((SettlementScope) -> Unit)?, close: () -> Unit) {
+internal fun StatementPage(api: SwiftApi, warehouse: String, expired: (Throwable) -> Unit, pay: ((SettlementScope) -> Unit)?) {
     val scope = rememberCoroutineScope()
-    var supplier by remember { mutableStateOf(initial) }
+    var supplier by remember { mutableStateOf<Choice?>(null) }
     var choosing by remember { mutableStateOf(false) }
-    var today by remember { mutableStateOf("") }
     var from by remember { mutableStateOf("") }
     var to by remember { mutableStateOf("") }
     var paper by remember { mutableStateOf("continuous") }
@@ -1283,7 +1524,7 @@ private fun StatementPopup(api: SwiftApi, warehouse: String, initial: Choice?, e
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         try {
-            today = api.clock().getString("today")
+            val today = api.clock().getString("today")
             if (from.isEmpty()) from = today
             if (to.isEmpty()) to = today
         } catch (cancelled: CancellationException) {
@@ -1293,44 +1534,37 @@ private fun StatementPopup(api: SwiftApi, warehouse: String, initial: Choice?, e
             error = failure.displayMessage()
         }
     }
-    val document = preview
-    if (document != null) PrintPreview(document, paper, "修改范围", settle = pay?.let { callback ->
-        { callback(SettlementScope(supplier, from, to)) }
-    }) { preview = null }
-    else Popup(if (choosing) "选择供应商" else "供应商入库汇总", { if (choosing) choosing = false else close() },
-        locked = busy, width = 530, footer = if (choosing) null else {
-            {
-                Action(if (busy) "生成中…" else "生成预览", primary = true, modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy && supplier != null && from.isNotBlank() && to.isNotBlank()) {
-                    val chosen = supplier ?: return@Action
-                    scope.launch {
-                        busy = true
-                        error = null
-                        try {
-                            preview = api.receiptStatement(warehouse, chosen.id, from, to, paper)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            expired(failure)
-                            error = failure.displayMessage()
-                        } finally { busy = false }
-                    }
-                }
-            }
-        }) {
+    Card {
+        SectionTitle("制单范围")
+        SelectionRow("供应商", supplier?.label ?: "选择供应商", WorkspaceGlyph.Profile, !busy) { choosing = true }
+        DateField("开始日期", from, !busy, asRow = true) { from = it }
+        DateField("结束日期", to, !busy, asRow = true) { to = it }
+        MenuField("纸张", paper, mapOf("continuous" to "241 × 93 mm 连续纸", "a4" to "A4"), !busy) { paper = it }
         ErrorBanner(error)
-        if (choosing) ChoiceList(api, "/suppliers", warehouse, expired) { supplier = it; choosing = false }
-        else {
-            Card {
-                SectionTitle("制单范围")
-                SelectionRow("供应商", supplier?.label ?: "选择供应商", WorkspaceGlyph.Profile, !busy) { choosing = true }
-                DateField("开始日期", from, !busy, asRow = true) { from = it }
-                DateField("结束日期", to, !busy, asRow = true) { to = it }
-            }
-            Card {
-                MenuField("纸张", paper, mapOf("continuous" to "241 × 93 mm 连续纸", "a4" to "A4"), !busy) { paper = it }
+        Action(if (busy) "生成中…" else "生成预览", primary = true, modifier = Modifier.fillMaxWidth(),
+            enabled = !busy && supplier != null && from.isNotBlank() && to >= from) {
+            val chosen = supplier ?: return@Action
+            scope.launch {
+                busy = true
+                error = null
+                try {
+                    preview = api.receiptStatement(warehouse, chosen.id, from, to, paper)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    expired(failure)
+                    error = failure.displayMessage()
+                } finally { busy = false }
             }
         }
+    }
+    if (choosing) Popup("选择供应商", close = { choosing = false }) {
+        ChoiceList(api, "/suppliers", warehouse, expired) { supplier = it; choosing = false }
+    }
+    preview?.let { document ->
+        PrintPreview(document, paper, "修改范围", settle = pay?.let { callback ->
+            { preview = null; callback(SettlementScope(supplier, from, to)) }
+        }) { preview = null }
     }
 }
 
@@ -1366,107 +1600,6 @@ private fun PrintPreview(document: JSONObject, paper: String, closeLabel: String
             onRelease = { it.destroy() },
         )
     }
-}
-
-@Composable
-private fun FinanceView(api: SwiftApi, warehouse: String, revision: Int, expired: (Throwable) -> Unit) {
-    var selectingPeriod by remember { mutableStateOf(false) }
-    var from by remember { mutableStateOf("") }
-    var to by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("" to "") }
-    var reload by remember { mutableStateOf(0) }
-    var report by remember { mutableStateOf<JSONObject?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(warehouse, revision, filter, reload) {
-        error = null
-        report = null
-        try {
-            report = api.finance(warehouse, filter.first, filter.second)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            expired(failure)
-            error = failure.displayMessage()
-        }
-    }
-    val period = report?.let {
-        val first = it.optString("from")
-        val last = it.optString("to")
-        val dates = if (first == last) first else "$first 至 $last"
-        "$dates · ${it.optString("currency", "CNY")}"
-    } ?: listOf(filter.first, filter.second).filter(String::isNotBlank).distinct().joinToString(" 至 ").ifEmpty { "今天" }
-    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
-        SelectionRow("统计期间", period, WorkspaceGlyph.Calendar) {
-            from = filter.first
-            to = filter.second
-            selectingPeriod = true
-        }
-    }
-    if (selectingPeriod) {
-        Popup("统计期间", close = { selectingPeriod = false }, footer = {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action("今天", modifier = Modifier.weight(1f)) {
-                    filter = "" to ""; reload++; selectingPeriod = false
-                }
-                Action("查询", primary = true, modifier = Modifier.weight(1f)) {
-                    filter = from to to; reload++; selectingPeriod = false
-                }
-            }
-        }) {
-            DateField("开始日期", from, asRow = true) { from = it }
-            DateField("结束日期", to, asRow = true) { to = it }
-        }
-    }
-    ErrorBanner(error)
-    if (error != null) Action("重试") { reload++ }
-    if (report == null && error == null) Text("正在加载…")
-    report?.let { result ->
-        Card {
-            SectionTitle("当前余额")
-            FinanceValue("已计价库存", result.optString("stockValue"), emphasized = true)
-            FinanceValue("供应商欠款", result.optString("outstanding"), emphasized = true)
-            FinanceValue("未计价库存项", result.optString("unpricedBalances"))
-        }
-        Card {
-            SectionTitle("期间汇总")
-            Text("组织时区 ${result.optString("timezone")}", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FinancialValues(result.getJSONObject("totals"))
-        }
-        val days = result.objects("days")
-        if (days.size > 1) {
-            SectionTitle("每日明细")
-            days.forEach { day ->
-                Card {
-                    SectionTitle(day.optString("date"))
-                    FinancialValues(day)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FinanceValue(label: String, value: String, emphasized: Boolean = false) {
-    if (value.isEmpty()) return
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-        Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontFamily = FontFamily.Monospace,
-            fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium,
-            color = if (emphasized) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-    }
-}
-
-@Composable
-private fun FinancialValues(day: JSONObject) {
-    FinanceValue("入库金额", day.optString("receipts"))
-    FinanceValue("出库金额", day.optString("shipments"))
-    FinanceValue("已计价出库成本", day.optString("shipmentCost"))
-    FinanceValue("供应商净付款", day.optString("payments"))
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    FinanceValue("销售毛利", day.optString("grossProfit").ifEmpty { "成本或售价缺失" }, emphasized = true)
-    FinanceValue("未定价入库笔数", day.optString("unpricedReceipts"))
-    FinanceValue("金额或成本不全的出库笔数", day.optString("incompleteShipments"))
 }
 
 @Composable

@@ -17,6 +17,7 @@ type customField struct {
 	Type    string   `json:"type"`
 	Value   string   `json:"value"`
 	Options []string `json:"options,omitempty"`
+	Scan    bool     `json:"scan,omitempty"`
 }
 
 func normalizeFields(fields []customField) error {
@@ -32,6 +33,9 @@ func normalizeFields(fields []customField) error {
 		}
 		if f.Type != "select" && len(f.Options) != 0 {
 			return invalid("只有下拉字段可以配置选项")
+		}
+		if f.Type != "text" && f.Scan {
+			return invalid("只有文本字段可以启用扫码录入")
 		}
 		switch f.Type {
 		case "text":
@@ -93,6 +97,7 @@ type product struct {
 	ProductID      string        `json:"productId"`
 	Code           string        `json:"code"`
 	Name           string        `json:"name"`
+	Kind           string        `json:"kind"`
 	Unit           string        `json:"unit"`
 	Specification  string        `json:"specification"`
 	Barcode        string        `json:"barcode"`
@@ -104,7 +109,7 @@ type product struct {
 }
 
 const productSelect = `SELECT s.id,p.id,s.code,p.name,p.unit,p.custom_fields,p.receipt_fields,p.serial_label,p.version,s.specification,
-	COALESCE(b.code,''),COALESCE(common.code,'')
+	COALESCE(b.code,''),COALESCE(common.code,''),p.kind
 	FROM skus s JOIN products p ON p.id=s.product_id
 	LEFT JOIN catalog_barcodes b ON b.sku_id=s.id
 	LEFT JOIN catalog_barcodes common ON common.product_id=p.id AND common.sku_id IS NULL`
@@ -120,7 +125,7 @@ func scanProduct(s rowScanner) (product, string, error) {
 	var row product
 	var fields, receipt string
 	err := s.Scan(&row.ID, &row.ProductID, &row.Code, &row.Name, &row.Unit, &fields, &receipt, &row.SerialLabel, &row.Version,
-		&row.Specification, &row.Barcode, &row.ProductBarcode)
+		&row.Specification, &row.Barcode, &row.ProductBarcode, &row.Kind)
 	if err == nil {
 		err = json.Unmarshal([]byte(fields), &row.CustomFields)
 	}
@@ -132,14 +137,18 @@ func scanProduct(s rowScanner) (product, string, error) {
 
 func (a *app) products(w http.ResponseWriter, r *http.Request, _ principal, auth authentication) error {
 	barcode := strings.TrimSpace(r.URL.Query().Get("barcode"))
+	kind := r.URL.Query().Get("itemKind")
 	if barcode != "" && !textValid(barcode, 100) {
 		return invalid("条码格式无效")
 	}
+	if kind != "" && !itemKind(kind) {
+		return invalid("商品用途无效")
+	}
 	return readPage(a, w, r, auth, "", productSelect+` WHERE s.org_id=?
-		AND (?='' OR b.code=? OR common.code=?)
+		AND (?='' OR b.code=? OR common.code=?) AND (?='' OR p.kind=?)
 		AND s.id<? AND (s.code||' '||p.name||' '||s.specification||' '||COALESCE(b.code,'')||' '||COALESCE(common.code,'')||' '||p.custom_fields)
 		LIKE ? ESCAPE '\' ORDER BY s.id DESC LIMIT ?`,
-		scanProduct, func(p principal, _ listQuery) []any { return []any{p.OrgID, barcode, barcode, barcode} })
+		scanProduct, func(p principal, _ listQuery) []any { return []any{p.OrgID, barcode, barcode, barcode, kind, kind} })
 }
 
 type variantInput struct {
@@ -152,9 +161,13 @@ type productInput struct {
 	Name, Unit, SerialLabel, ProductBarcode string
 	CustomFields, ReceiptFields             []customField
 	Variants                                []variantInput
+	Kind                                    string `json:"kind,omitempty"`
 }
 
 func (i *productInput) validate() error {
+	if i.Kind != "" && !itemKind(i.Kind) {
+		return invalid("请选择普通商品、原材料或成品")
+	}
 	i.Name, i.Unit, i.SerialLabel = strings.TrimSpace(i.Name), strings.TrimSpace(i.Unit), strings.TrimSpace(i.SerialLabel)
 	i.ProductBarcode = strings.TrimSpace(i.ProductBarcode)
 	if !textValid(i.Name, 240) || !textValid(i.Unit, 48) || (i.SerialLabel != "" && !textValid(i.SerialLabel, 96)) ||
@@ -279,6 +292,7 @@ func (a *app) saveProduct(w http.ResponseWriter, r *http.Request, _ principal, a
 	}{input, tag}, status, func(ctx context.Context, tx *sql.Tx, p principal) (writeResult, error) {
 		var result writeResult
 		productID := id()
+		kind := input.Kind
 		result.Version = 1
 		known := map[string]string{}
 		if target != "" {
@@ -293,15 +307,21 @@ func (a *app) saveProduct(w http.ResponseWriter, r *http.Request, _ principal, a
 				return result, problem{412, "version_conflict", "商品已被修改，请重新加载"}
 			}
 			productID, result.Version = old.ProductID, old.Version+1
+			if kind == "" {
+				kind = old.Kind
+			}
 			known, err = prepareVariants(ctx, tx, old, input)
 			if err != nil {
 				return result, err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO products(id,org_id,name,custom_fields,receipt_fields,serial_label,unit,version)
-			VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,custom_fields=excluded.custom_fields,
-			receipt_fields=excluded.receipt_fields,serial_label=excluded.serial_label,unit=excluded.unit,version=excluded.version`,
-			productID, p.OrgID, input.Name, fieldsJSON(input.CustomFields), fieldsJSON(input.ReceiptFields), input.SerialLabel, input.Unit, result.Version)
+		if kind == "" {
+			kind = "goods"
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO products(id,org_id,name,custom_fields,receipt_fields,serial_label,unit,version,kind)
+			VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,custom_fields=excluded.custom_fields,
+			receipt_fields=excluded.receipt_fields,serial_label=excluded.serial_label,unit=excluded.unit,version=excluded.version,kind=excluded.kind`,
+			productID, p.OrgID, input.Name, fieldsJSON(input.CustomFields), fieldsJSON(input.ReceiptFields), input.SerialLabel, input.Unit, result.Version, kind)
 		if err != nil {
 			return result, err
 		}
@@ -336,6 +356,10 @@ func (a *app) saveProduct(w http.ResponseWriter, r *http.Request, _ principal, a
 	})
 }
 
+func itemKind(kind string) bool {
+	return kind == "goods" || kind == "material" || kind == "finished"
+}
+
 func addBarcode(ctx context.Context, tx *sql.Tx, org, productID, sku, barcode string) error {
 	if barcode == "" {
 		return nil
@@ -350,6 +374,7 @@ func prepareVariants(ctx context.Context, tx *sql.Tx, old product, input product
 		kept[variant.ID] = true
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id,code,EXISTS(SELECT 1 FROM stock_lines WHERE sku_id=skus.id)
+		OR EXISTS(SELECT 1 FROM stock_documents WHERE production_sku_id=skus.id)
 		FROM skus WHERE product_id=?`, old.ProductID)
 	if err != nil {
 		return nil, err

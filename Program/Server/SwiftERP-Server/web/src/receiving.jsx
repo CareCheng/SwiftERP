@@ -3,7 +3,7 @@ import { ImagePlus } from 'lucide-react'
 import jsQR from 'jsqr'
 import QRCode from 'qrcode'
 import { api, listPath, newRequestKey } from './api'
-import { Button, Dialog, Field, Notice, Picker, Toggle } from './ui'
+import { Button, Dialog, Field, Notice, Picker, Toggle, useResource } from './ui'
 import { SelectField } from './stock'
 
 export const receivingMethods = { bank: '银行卡转账', wechat: '微信', alipay: '支付宝', unionpay: '云闪付' }
@@ -131,7 +131,7 @@ export function Settlement({ warehouse, seed, from, to, close, saved, onError })
   report.current = onError
   const account = details?.accounts[choice]
   const selected = receipts.filter(item => ids.includes(item.id))
-    .sort((a, b) => a.businessDate.localeCompare(b.businessDate) || Number(a.number.slice(3)) - Number(b.number.slice(3)))
+    .sort((a, b) => a.businessDate.localeCompare(b.businessDate) || (a.postingSequence ?? 0) - (b.postingSequence ?? 0) || a.id.localeCompare(b.id))
   const total = selected.reduce((sum, row) => sum + cents(row.outstanding), 0)
   const amount = entered ?? money(total)
   let remaining = cents(amount)
@@ -236,4 +236,71 @@ export function Settlement({ warehouse, seed, from, to, close, saved, onError })
       </footer>
     </form>
   </Dialog>
+}
+
+export function Payments({ item, today, admin, refresh, changed, onError, lock }) {
+  const [cursor, setCursor] = useState('')
+  const [payment, setPayment] = useState(null)
+  const [fields, setFields] = useState({ amount: '', method: 'bank', reference: '', businessDate: '', note: '' })
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState(null)
+  const pending = useRef(null)
+  const path = '/documents/' + item.id + '/payments'
+  const { data, error } = useResource(listPath(path, { cursor, limit: 10 }), refresh, onError)
+  const set = (name, value) => setFields(previous => ({ ...previous, [name]: value }))
+
+  async function submit() {
+    const target = payment === 'new' ? path : path + '/' + payment.id + '/reverse'
+    const body = payment === 'new' ? fields : { note: fields.note }
+    const fingerprint = JSON.stringify([target, body])
+    if (pending.current?.fingerprint !== fingerprint) pending.current = { fingerprint, key: newRequestKey() }
+    setBusy(true)
+    lock(true)
+    setProblem(null)
+    try {
+      await api(target, { method: 'POST', body, key: pending.current.key })
+      pending.current = null
+      setPayment(null)
+      setCursor('')
+      changed()
+    } catch (error) {
+      setProblem(error)
+      onError(error)
+    } finally {
+      setBusy(false)
+      lock(false)
+    }
+  }
+
+  function start(value) {
+    setFields({ amount: value === 'new' ? item.outstanding : '', method: 'bank', reference: '', businessDate: today, note: '' })
+    setProblem(null)
+    setPayment(value)
+  }
+
+  return <section className="payments">
+    <h3>供应商结算</h3>
+    <p>{!item.amount ? '补齐入库商品价格后可登记付款。' : item.reversedById ? '入库单已冲销' :
+      `应付 ${item.amount} CNY　已付 ${item.paid} CNY　未付 ${item.outstanding} CNY`}</p>
+    <Notice error={error} />
+    {data?.items.map(row => <div className="payment-row" key={row.id}>
+      <span>{row.businessDate} · {row.reversesId ? '付款冲销' : paymentMethods[row.method]} · {row.amount} CNY {row.settlementNumber} {row.receivingName} {row.receivingTail && `尾号 ${row.receivingTail}`} {row.reference} {row.note} {row.reversedById && '（已冲销）'}</span>
+      {admin && !payment && !row.reversesId && !row.reversedById && <Button onClick={() => start(row)}>冲销付款</Button>}
+    </div>)}
+    {cursor && <Button onClick={() => setCursor('')}>最新付款</Button>}
+    {data?.nextCursor && <Button onClick={() => setCursor(data.nextCursor)}>更早付款</Button>}
+    {admin && !payment && Number(item.outstanding) > 0 && <Button onClick={() => start('new')}>登记付款</Button>}
+    {payment && <div className="payment-entry">
+      <Notice error={problem} />
+      {payment === 'new' && <div className="form-grid">
+        <Field label="付款金额（CNY）" inputMode="decimal" value={fields.amount} change={value => set('amount', value)} />
+        <SelectField label="付款方式" value={fields.method} change={value => set('method', value)} choices={paymentMethods} />
+        <Field label="付款参考号（可选）" value={fields.reference} change={value => set('reference', value)} />
+        <Field label="付款日期" type="date" min={item.businessDate} max={today} value={fields.businessDate} change={value => set('businessDate', value)} />
+      </div>}
+      <Field label={payment === 'new' ? '付款备注' : '付款冲销原因'} value={fields.note} change={value => set('note', value)} />
+      <div className="payment-row"><Button disabled={busy} onClick={() => setPayment(null)}>取消</Button>
+        <Button disabled={busy} tone="primary" onClick={submit}>{payment === 'new' ? '确认付款' : '确认冲销付款'}</Button></div>
+    </div>}
+  </section>
 }

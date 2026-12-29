@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react'
-import { ArrowUpRight, Box, Database, Github, Info, Radio, Save, Server, Tags } from 'lucide-react'
+import { ArrowUpRight, Box, Database, Github, Info, Radio, Save, Server, ShieldCheck, Tags } from 'lucide-react'
 import { api } from './api'
 import { ServerUpdate } from './updates'
 import { Button, Field, Loading, Notice } from './ui'
@@ -7,6 +7,7 @@ import { Button, Field, Loading, Notice } from './ui'
 const sections = [
   { key: 'network', label: '网络', icon: Radio, fields: ['origin', 'port'] },
   { key: 'storage', label: '存储', icon: Database, fields: ['databasePath', 'configPath'] },
+  { key: 'session', label: '登录与离线', icon: ShieldCheck },
   { key: 'about', label: '关于', icon: Info },
 ]
 const projectRepository = 'https://github.com/CareCheng/SwiftERP'
@@ -31,6 +32,7 @@ export function ServerSettings({ onError }) {
   const id = useId()
   const [section, setSection] = useState('network')
   const [showAbout, setShowAbout] = useState(false)
+  const [showSession, setShowSession] = useState(false)
   const [editor, setEditor] = useState(null)
   const [feedback, setFeedback] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -53,6 +55,7 @@ export function ServerSettings({ onError }) {
   function select(key) {
     setSection(key)
     if (key === 'about') setShowAbout(true)
+    if (key === 'session') setShowSession(true)
   }
 
   function selectWithKey(event, index) {
@@ -118,13 +121,13 @@ export function ServerSettings({ onError }) {
         <Icon size={17} aria-hidden="true" />{label}
       </button>)}
     </div>
-    {section !== 'about' && settings?.restartRequired && <div className="settings-warning" role="status">
+    {['network', 'storage'].includes(section) && settings?.restartRequired && <div className="settings-warning" role="status">
       <strong>等待重启</strong><span>已保存的配置将在重启 SwiftERP 服务后生效。</span>
       {settings.saved.origin && settings.saved.origin !== settings.current.origin && <span>新访问地址 <b>{settings.saved.origin}</b></span>}
     </div>}
     {sections.map(({ key, fields }) => <section key={key} id={`${id}-panel-${key}`}
       role="tabpanel" aria-labelledby={`${id}-tab-${key}`} hidden={section !== key}>
-      {key === 'about' ? showAbout && <div className="server-layout">
+      {key === 'session' ? showSession && <SessionPolicy onError={onError} /> : key === 'about' ? showAbout && <div className="server-layout">
         <ServerUpdate pendingConfiguration={settings?.restartRequired} settingsReady={Boolean(settings) && !settingsError} />
         <ProjectDetails />
       </div> : <>
@@ -225,4 +228,75 @@ function parseSite(value) {
   } catch {
     return null
   }
+}
+
+const sessionFields = [
+  ['accessMinutes', '访问凭据有效期（分钟）', 720],
+  ['idleDays', '连续未使用期限（天）', 365],
+  ['offlineHours', '离线工作区授权期限（小时）', 8760],
+]
+
+function SessionPolicy({ onError }) {
+  const [current, setCurrent] = useState(null)
+  const [draft, setDraft] = useState({})
+  const [message, setMessage] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [reload, setReload] = useState(0)
+
+  function accept(policy) {
+    setCurrent(policy)
+    setDraft(Object.fromEntries(sessionFields.map(([key]) => [key, String(policy[key])])))
+  }
+
+  useEffect(() => {
+    let active = true
+    api('/server/session-policy').then(policy => {
+      if (active) accept(policy)
+    }).catch(error => {
+      if (active) { setMessage(error); onError(error) }
+    })
+    return () => { active = false }
+  }, [reload])
+
+  const changed = current && sessionFields.some(([key]) => draft[key] !== String(current[key]))
+  async function save(event) {
+    event.preventDefault()
+    if (!changed || busy) return
+    if (sessionFields.some(([key, , max]) => !/^\d+$/.test(draft[key]) || Number(draft[key]) < 1 || Number(draft[key]) > max)
+        || Number(draft.offlineHours) > Number(draft.idleDays) * 24) {
+      setMessage('请输入范围内的整数，离线授权期限须在未使用期限内。')
+      return
+    }
+    setBusy(true)
+    setMessage(null)
+    try {
+      accept(await api('/server/session-policy', {
+        method: 'PUT', version: current.version,
+        body: Object.fromEntries(sessionFields.map(([key]) => [key, Number(draft[key])])),
+      }))
+      setMessage(true)
+    } catch (error) {
+      setMessage(error)
+      onError(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <div className="server-layout">
+    <form className="settings-card server-draft" onSubmit={save}>
+      <SettingsTitle icon={ShieldCheck}>客户端登录时效</SettingsTitle>
+      {!current && !message && <Loading />}
+      {current && sessionFields.map(([key, label, max]) => <Field key={key} label={label}
+        type="number" min="1" max={max} step="1" value={draft[key]} disabled={busy}
+        change={value => setDraft({ ...draft, [key]: value })} />)}
+      <p className="muted">设备会话在联网时自动续期。已离线的设备在下次验证时取得新的离线授权期限。</p>
+      {message === true ? <div className="success" role="status">登录配置已保存。</div> : message && <Notice error={message} />}
+      {(!current && message || message?.status === 412) && <Button onClick={() => { setMessage(null); setReload(n => n + 1) }}>重新读取配置</Button>}
+      {current && <footer className="server-form-footer"><div className="settings-actions">
+        <Button disabled={!changed || busy} onClick={() => { accept(current); setMessage(null) }}>恢复已保存值</Button>
+        <Button type="submit" tone="primary" icon={Save} disabled={!changed || busy}>{busy ? '正在保存…' : '保存配置'}</Button>
+      </div></footer>}
+    </form>
+  </div>
 }

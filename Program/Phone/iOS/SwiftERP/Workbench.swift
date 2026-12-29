@@ -42,16 +42,19 @@ enum StockAction: String, Identifiable {
 }
 
 private enum Overlay: Identifiable {
-    case preferences, about, warehouse, detail(String), statement, settlement(StockRecord?, String, String), edit(StockAction, StockRecord?), product(StockRecord), ship([StockRecord])
+    case sync, draft(LocalOrder), preferences, about, warehouse, detail(String, Bool), settlement(StockRecord?, String, String), edit(StockAction, StockRecord?), product(StockRecord), ship([StockRecord])
+    case production(ProductionDraft, StockRecord?)
     var id: String {
         switch self {
+        case .production(let draft, _): "production-\(draft.issueId ?? "")"
+        case .sync: "sync"
+        case .draft(let order): "draft-\(order.id)"
         case .preferences: "preferences"
         case .about: "about"
         case .warehouse: "warehouse"
-        case .statement: "receipt-statement"
         case .settlement: "supplier-settlement"
         case .ship: "shipment-batch"
-        case .detail(let id): "detail-\(id)"
+        case .detail(let id, _): "detail-\(id)"
         case .product(let record): "product-\(record.id)"
         case .edit(let action, let record): "edit-\(action.rawValue)-\(record?.id ?? "")"
         }
@@ -67,18 +70,36 @@ func movementLabel(_ value: String?) -> String {
     }
 }
 
+func productionMovementLabel(_ type: String?, _ purpose: String?) -> String {
+    switch purpose {
+    case "production_issue": "生产领料"
+    case "production_output": "完工入库"
+    default: movementLabel(type)
+    }
+}
+
+func documentLabel(_ row: StockRecord) -> String {
+    if row.productionOutputSkuId != nil { return "生产领料" }
+    if row.productionIssueId != nil { return "完工入库" }
+    return movementLabel(row.type)
+}
+
 struct Workbench: View {
     let api: SwiftAPI
     let session: Session
     @State private var section: Section = .overview
     @State private var warehouse: StockRecord?
     @State private var overlay: Overlay?
+    @State private var stockPage: Overlay?
+    @State private var pendingStockPage: Overlay?
+    @State private var register = ""
     @State private var revision = 0
+    @State private var syncError: String?
     @State private var catalog = "/products"
     @State private var notice: String?
     @State private var noticeSection: Section?
-    @State private var settlement: StockRecord?
-    @State private var payments = false
+    @State private var finance = FinanceSelection(screen: .report)
+    @State private var financeFilters: [FinanceScreen: FinanceSelection] = [:]
     @Environment(AppUpdates.self) private var updates
 
     private var warehouseID: String { session.user.warehouseId.isEmpty ? warehouse?.id ?? "" : session.user.warehouseId }
@@ -92,55 +113,119 @@ struct Workbench: View {
             guard !session.user.warehouseId.isEmpty else { return }
             warehouse = try? await api.list("/warehouses", warehouse: session.user.warehouseId).items.first
         }
-        .sheet(item: $overlay) { selection in
-            switch selection {
-            case .preferences:
-                WorkspaceSettings(api: api, session: session, close: { overlay = nil })
-            case .about:
-                AboutApp(close: { overlay = nil })
-            case .warehouse:
-                SwiftSheet(title: "当前仓库", close: { overlay = nil }) {
-                    if session.user.warehouseId.isEmpty {
-                        WorkspaceRow(title: "查看全部仓库", icon: "building.2") { warehouse = nil; overlay = nil }
+        .onChange(of: api.sync.cursor) { _, _ in revision += 1 }
+        .sheet(item: $overlay, onDismiss: {
+            if let pendingStockPage { stockPage = pendingStockPage; self.pendingStockPage = nil }
+        }) { selection in presentation(selection) }
+        .fullScreenCover(item: $stockPage) { selection in presentation(selection) }
+    }
+
+    private func presentStock(_ page: Overlay) {
+        if overlay == nil { stockPage = page }
+        else { pendingStockPage = page; overlay = nil }
+    }
+
+    private func closePresentation() {
+        stockPage = nil
+        overlay = nil
+    }
+
+    @ViewBuilder
+    private func presentation(_ selection: Overlay) -> some View {
+        switch selection {
+        case .sync:
+            SwiftSheet(title: "数据同步", close: { closePresentation() }) {
+                Text(api.sync.time.isEmpty ? "尚未下载工作区" : "上次同步 \(api.sync.time)")
+                if !api.sync.issue.isEmpty { Text(api.sync.issue).foregroundStyle(.secondary) }
+                ErrorMessage(message: syncError)
+                Button("立即同步") { Task { await api.synchronize() } }.buttonStyle(SwiftAction())
+                ForEach(api.sync.orders) { order in
+                    SwiftCard {
+                        Text(order.number.isEmpty ? movementLabel(order.form?.type) + "草稿" : order.number).font(.headline)
+                        Text(order.state == "draft" ? "草稿" : ["blocked", "review"].contains(order.state) ? "待处理" : order.state == "accepted" ? "已接收" : "待同步")
+                        if !order.note.isEmpty { Text(order.note) }
+                        if ["pending", "sending", "accepted"].contains(order.state), let form = order.form,
+                           form.type == "shipment", form.production != nil, let output = form.output {
+                            Button("登记完工") {
+                                presentStock(.production(ProductionDraft(issueId: order.id, number: order.number, item: output), form.warehouse))
+                            }.buttonStyle(SwiftAction())
+                        }
+                        if ["draft", "blocked", "review"].contains(order.state), order.form != nil {
+                            HStack {
+                                Button("继续编辑") { presentStock(.draft(order)) }.buttonStyle(SwiftAction())
+                                Button("移除本机记录", role: .destructive) {
+                                    do { try api.removeDraft(id: order.id) } catch { syncError = error.localizedDescription }
+                                }.buttonStyle(SwiftAction())
+                            }
+                        }
                     }
-                    ChoiceList(api: api, path: "/warehouses", warehouse: session.user.warehouseId) { warehouse = $0; overlay = nil }
                 }
-            case .product(let record):
-                SwiftSheet(title: record.name ?? "商品档案", close: { overlay = nil }) {
-                    VisibleFields(entries: [("SKU", record.code), ("单位", record.unit), ("规格", record.specification), ("商品条码", record.barcode?.isEmpty == false ? record.barcode : record.productBarcode), ("录入 SN", record.serialLabel)]
-                        + (record.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
+            }
+        case .draft(let order):
+            StockEditor(api: api, kind: StockAction(rawValue: order.form?.type ?? "") ?? .receipt,
+                scopedWarehouse: session.user.warehouseId, defaultWarehouse: warehouse, original: nil, offline: order,
+                close: { closePresentation() }) { result in
+                closePresentation()
+                notice = "\(result.postingLabel) · \(result.number ?? "")"
+                noticeSection = .documents
+                section = .documents
+                revision += 1
+            }
+        case .preferences:
+            WorkspaceSettings(api: api, session: session, close: { closePresentation() })
+        case .about:
+            AboutApp(close: { closePresentation() })
+        case .warehouse:
+            SwiftSheet(title: "当前仓库", close: { closePresentation() }) {
+                if session.user.warehouseId.isEmpty {
+                    WorkspaceRow(title: "查看全部仓库", icon: "building.2") { warehouse = nil; closePresentation() }
                 }
-            case .statement:
-                StatementEditor(api: api, warehouse: warehouseID, initialSupplier: settlement,
-                    pay: session.administrator ? { supplier, from, to in overlay = .settlement(supplier, from, to) } : nil, close: { overlay = nil })
-            case .settlement(let supplier, let from, let to):
-                SettlementEditor(api: api, warehouse: warehouseID, initialSupplier: supplier, from: from, to: to, close: { overlay = nil }) { result in
-                    overlay = nil
-                    notice = "付款已登记　\(result.number ?? "")"
-                    noticeSection = .finance
-                    revision += 1
+                ChoiceList(api: api, path: "/warehouses", warehouse: session.user.warehouseId) { warehouse = $0; closePresentation() }
+            }
+        case .product(let record):
+            SwiftSheet(title: record.name ?? "商品档案", close: { closePresentation() }) {
+                VisibleFields(entries: [("SKU", record.code), ("单位", record.unit), ("规格", record.specification), ("商品条码", record.barcode?.isEmpty == false ? record.barcode : record.productBarcode), ("录入 SN", record.serialLabel)]
+                    + (record.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
+            }
+        case .settlement(let supplier, let from, let to):
+            SettlementEditor(api: api, warehouse: warehouseID, initialSupplier: supplier, from: from, to: to, close: { closePresentation() }) { result in
+                closePresentation()
+                notice = "付款已登记　\(result.number ?? "")"
+                noticeSection = .finance
+                revision += 1
+            }
+        case .detail(let id, let payments):
+            Detail(api: api, id: id, session: session, finance: payments, close: { closePresentation(); revision += 1 }, finish: { record in
+                if let item = record.productionItem?.record {
+                    presentStock(.production(ProductionDraft(issueId: record.id, number: record.number, item: item),
+                        record.warehouseId.map { StockRecord(id: $0, name: record.warehouse) }))
                 }
-            case .detail(let id):
-                Detail(api: api, id: id, session: session, finance: section == .finance, close: { overlay = nil; revision += 1 }) { record in
-                    overlay = .edit(.reversal, record)
-                }
-            case .ship(let batch):
-                StockEditor(api: api, kind: .shipment, scopedWarehouse: session.user.warehouseId, defaultWarehouse: warehouse,
-                    original: nil, seed: batch, close: { overlay = nil }) { result in
-                    overlay = nil; notice = result.number.map { "\($0) 已过账" }; revision += 1
-                    noticeSection = .documents; section = .documents
-                }
-            case .edit(let kind, let record):
-                StockEditor(api: api, kind: kind, scopedWarehouse: session.user.warehouseId, defaultWarehouse: warehouse,
-                    original: record, close: { overlay = nil }) { result in
-                    overlay = nil
-                    let label = [.product, .warehouse, .supplier].contains(kind) ? "已保存" : "已过账"
-                    notice = result.number.map { "\(label) · \($0)" } ?? label
-                    revision += 1
-                    let destination: Section = [.product, .warehouse, .supplier].contains(kind) ? .catalog : .documents
-                    noticeSection = destination
-                    section = destination
-                }
+            }) { record in
+                presentStock(.edit(.reversal, record))
+            }
+        case .production(let draft, let sourceWarehouse):
+            StockEditor(api: api, kind: draft.issueId == nil ? .shipment : .receipt,
+                scopedWarehouse: session.user.warehouseId, defaultWarehouse: sourceWarehouse ?? warehouse,
+                original: nil, production: draft, close: { closePresentation() }) { result in
+                closePresentation(); notice = result.number.map { "\($0) \(result.postingLabel)" }; revision += 1
+                noticeSection = .documents; section = .documents
+            }
+        case .ship(let batch):
+            StockEditor(api: api, kind: .shipment, scopedWarehouse: session.user.warehouseId, defaultWarehouse: warehouse,
+                original: nil, seed: batch, close: { closePresentation() }) { result in
+                closePresentation(); notice = result.number.map { "\($0) \(result.postingLabel)" }; revision += 1
+                noticeSection = .documents; section = .documents
+            }
+        case .edit(let kind, let record):
+            StockEditor(api: api, kind: kind, scopedWarehouse: session.user.warehouseId, defaultWarehouse: warehouse,
+                original: record, close: { closePresentation() }) { result in
+                closePresentation()
+                let label = [.product, .warehouse, .supplier].contains(kind) ? "已保存" : result.postingLabel
+                notice = result.number.map { "\(label) · \($0)" } ?? label
+                revision += 1
+                let destination: Section = [.product, .warehouse, .supplier].contains(kind) ? .catalog : .documents
+                noticeSection = destination
+                section = destination
             }
         }
     }
@@ -164,11 +249,15 @@ struct Workbench: View {
     }
 
     private func workspace(_ tab: Section) -> some View {
-        NavigationStack {
-            workspacePage(tab) { pageContent(tab) }
-                .id(tab)
-                .toolbar(.hidden, for: .navigationBar)
-                .safeAreaInset(edge: .top, spacing: 0) {
+        NavigationStack { workspaceRoot(tab) }
+    }
+
+    private func workspaceRoot(_ tab: Section) -> some View {
+        workspacePage(tab) { pageContent(tab) }
+            .id(tab == .finance ? finance.screen.rawValue : tab.title)
+            .toolbar(.hidden, for: .navigationBar)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 6) {
                     HStack(spacing: 8) {
                         Button { overlay = .preferences } label: {
                             Image(systemName: "line.3.horizontal").font(.body.weight(.semibold))
@@ -190,12 +279,36 @@ struct Workbench: View {
                             Text(session.organizationName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
+                        Button { overlay = .sync } label: {
+                            Text(api.sync.orders.isEmpty ? (api.sync.online ? "同步" : "离线") : "同步 \(api.sync.orders.count)")
+                        }.buttonStyle(SwiftAction())
                     }
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .frame(maxWidth: 760)
                     .modifier(GlassBar())
-                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    if tab == .finance {
+                        FinanceTabs(selected: finance.screen, change: selectFinance)
+                            .frame(maxWidth: 760)
+                            .modifier(GlassBar())
+                    }
                 }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+    }
+
+    private var paymentAction: ((StockRecord?, String, String) -> Void)? {
+        guard session.administrator else { return nil }
+        return { supplier, from, to in overlay = .settlement(supplier, from, to) }
+    }
+
+    private func openFinance(_ selection: FinanceSelection) {
+        finance = selection
+        section = .finance
+    }
+
+    private func selectFinance(_ screen: FinanceScreen) {
+        if screen != finance.screen {
+            openFinance(financeFilters[screen] ?? FinanceSelection(screen: screen))
         }
     }
 
@@ -228,15 +341,29 @@ struct Workbench: View {
         switch tab {
         case .overview:
             if session.canPost { actions }
-            Overview(api: api, warehouse: warehouseID, revision: revision)
-            SectionHeading("近期单据")
-            RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, searchEnabled: false, open: { open($0.id) })
+            WorkbenchOverview(api: api, warehouse: warehouseID, revision: revision,
+                finance: openFinance, inventory: { section = .inventory }, documents: { section = .documents }, open: { open($0) })
         case .inventory:
             RecordList(api: api, path: "/inventory", warehouse: warehouseID, revision: revision,
-                ship: session.canPost ? { overlay = .ship($0) } : nil, open: { if let source = $0.receiptId { open(source) } })
+                newShipment: session.canPost ? { presentStock(.edit(.shipment, nil)) } : nil,
+                ship: session.canPost ? { presentStock(.ship($0)) } : nil, openDocument: { open($0) })
         case .documents:
-            if session.canPost { actions }
-            RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, open: { open($0.id) })
+            SectionHeading("出入库单据")
+            Picker("单据台账", selection: $register) {
+                Text("全部").tag("")
+                Text("入库").tag("receipt")
+                Text("出库").tag("shipment")
+                Text("生产").tag("production")
+                Text("冲销").tag("reversal")
+            }.pickerStyle(.segmented)
+            if session.canPost {
+                if register.isEmpty { actions }
+                if register == "receipt" { Button("新建入库") { presentStock(.edit(.receipt, nil)) }.buttonStyle(SwiftAction(primary: true)) }
+                if register == "shipment" { Button("新建出库") { presentStock(.edit(.shipment, nil)) }.buttonStyle(SwiftAction(primary: true)) }
+                if register == "production" { Button("生产领料") { presentStock(.production(ProductionDraft(), nil)) }.buttonStyle(SwiftAction(primary: true)) }
+            }
+            RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision,
+                register: register, open: { open($0.id) }).id(register)
         case .catalog:
             Picker("档案类别", selection: $catalog) {
                 Text("商品").tag("/products")
@@ -251,28 +378,13 @@ struct Workbench: View {
             }
             if catalog != "/products" { warehouseScope }
             RecordList(api: api, path: catalog, warehouse: catalog == "/products" ? "" : warehouseID, revision: revision,
-                settle: { settlement = $0; payments = true; section = .finance }, open: catalogOpen)
+                settle: { openFinance(FinanceSelection(screen: .settlements, supplier: FinanceSupplier($0))) }, open: catalogOpen)
                 .id(catalog)
         case .finance:
-            Picker("财务页面", selection: $payments) {
-                Text("财务概览").tag(false)
-                Text("供应商结算").tag(true)
-            }.pickerStyle(.segmented)
-            if payments && session.administrator {
-                Button { overlay = .settlement(settlement, "", "") } label: {
-                    Label("登记供应商付款", systemImage: "plus").frame(maxWidth: .infinity)
-                }.buttonStyle(SwiftAction(primary: true))
-            }
-            WorkspaceRow(title: "供应商入库汇总", value: "制单与打印", icon: "doc.text") { overlay = .statement }
-                .padding(.horizontal, 8)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-            if payments {
-                RecordList(api: api, path: "/documents", warehouse: warehouseID, revision: revision, finance: true,
-                    initialSupplier: settlement, open: { open($0.id) }).id(settlement?.id ?? "")
-            } else {
-                FinanceView(api: api, warehouse: warehouseID, revision: revision)
-            }
-
+            FinancePage(api: api, warehouse: warehouseID, revision: revision, selection: finance,
+                change: openFinance, rememberFilters: { financeFilters[$0.screen] = $0 },
+                pay: paymentAction, open: { id, payments in open(id, payments: payments) })
+                .id(finance).id(warehouseID)
         }
     }
 
@@ -296,79 +408,35 @@ struct Workbench: View {
 
     @ViewBuilder
     private var postingActions: some View {
-        Button { overlay = .edit(.receipt, nil) } label: {
+        Button { presentStock(.edit(.receipt, nil)) } label: {
             Label("新建入库", systemImage: "tray.and.arrow.down").fixedSize().frame(maxWidth: .infinity)
         }.buttonStyle(SwiftAction(primary: true))
-        Button { overlay = .edit(.shipment, nil) } label: {
+        Button { presentStock(.edit(.shipment, nil)) } label: {
             Label("新建出库", systemImage: "tray.and.arrow.up").fixedSize().frame(maxWidth: .infinity)
+        }.buttonStyle(SwiftAction())
+        Button { presentStock(.production(ProductionDraft(), nil)) } label: {
+            Text("生产领料").fixedSize().frame(maxWidth: .infinity)
         }.buttonStyle(SwiftAction())
     }
 
-    private func open(_ id: String) { overlay = .detail(id) }
+    private func open(_ id: String, payments: Bool = false) { presentStock(.detail(id, payments)) }
 
-}
-
-private struct Overview: View {
-    let api: SwiftAPI
-    let warehouse: String
-    let revision: Int
-    @State private var data: Summary?
-    @State private var error: String?
-    @State private var refresh = 0
-
-    var body: some View {
-        SwiftCard {
-            HStack {
-                Text("库存概况").font(.headline)
-                Spacer()
-                Button("刷新") { refresh += 1 }.buttonStyle(SwiftAction())
-            }
-            ErrorMessage(message: error)
-            if let data {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 124), spacing: 8)], spacing: 8) {
-                    metric("商品 SKU", data.products)
-                    metric("仓库", data.warehouses)
-                    metric("有库存记录", data.stocked)
-                    metric("今日过账", data.today)
-                }
-            } else if error == nil {
-                ProgressView("正在加载")
-            }
-        }
-        .task(id: "\(warehouse):\(revision):\(refresh)") {
-            error = nil
-            data = nil
-            do { data = try await api.summary(warehouse: warehouse) }
-            catch is CancellationError {}
-            catch { self.error = error.localizedDescription }
-        }
-    }
-
-    private func metric(_ label: String, _ value: Int) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.subheadline).foregroundStyle(.secondary)
-            Text(value.formatted()).font(.title2.bold()).monospacedDigit()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Palette.field, in: RoundedRectangle(cornerRadius: 10))
-    }
 }
 
 struct RecordList: View {
     private enum StockDestination {
-        case document(StockRecord), shipment(StockRecord)
+        case document(String), shipment(StockRecord)
     }
     let api: SwiftAPI
     let path: String
     let warehouse: String
     let revision: Int
-    var searchEnabled = true
-    var finance = false
-    var initialSupplier: StockRecord?
+    var register = ""
+    var newShipment: (() -> Void)?
     var ship: (([StockRecord]) -> Void)?
     var settle: ((StockRecord) -> Void)?
     var open: ((StockRecord) -> Void)?
+    var openDocument: ((String) -> Void)?
     @State private var query = ""
     @State private var cursors = [""]
     @State private var page: RecordPage?
@@ -376,11 +444,13 @@ struct RecordList: View {
     @State private var retry = 0
     @State private var from = ""
     @State private var to = ""
-    @State private var type = ""
+    @State private var status = ""
+    @State private var valuation = ""
     @State private var supplier: StockRecord?
     @State private var selectingSupplier = false
     @State private var outstanding = false
     @State private var sku: StockRecord?
+    @State private var itemKind = ""
     @State private var selectingSku = false
     @State private var selected = Set<String>()
     @State private var selectionError: String?
@@ -389,27 +459,28 @@ struct RecordList: View {
     @State private var batchMode = false
     @State private var stockDetail: StockRecord?
     @State private var stockDestination: StockDestination?
-    @State private var initializedFilters = false
 
-    private var filterKey: String { [from, to, type, supplier?.id ?? "", sku?.id ?? "", String(outstanding)].joined(separator: "|") }
+    private var filterKey: String { [from, to, status, valuation, supplier?.id ?? "", sku?.id ?? "", itemKind, String(outstanding)].joined(separator: "|") }
+    private var inventoryFilters: [String: String] { ["supplierId": supplier?.id ?? "", "skuId": sku?.id ?? "", "itemKind": itemKind, "valuation": valuation] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if searchEnabled {
-                SwiftField(label: searchLabel, value: Binding(get: { query }, set: { query = $0; cursors = [""] }),
-                    scanLimit: path == "/products" || path == "/inventory" ? 240 : nil)
-                if path == "/documents" || path == "/suppliers" || path == "/inventory" {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { listActions }
-                        VStack(alignment: .leading, spacing: 8) { listActions }
-                    }
-                }
-                if showFilters { filters }
-                if finance && !showFilters && (supplier != nil || outstanding) {
-                    Text([supplier?.name, outstanding ? "仅待付款" : nil].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
+            if path == "/inventory" {
+                SectionHeading(batchMode ? "选择出库批次" : "库存余额")
+                if let newShipment, !batchMode {
+                    Button(action: newShipment) { Text("新建出库").frame(maxWidth: .infinity) }
+                        .buttonStyle(SwiftAction(primary: true))
                 }
             }
+            SwiftField(label: searchLabel, value: Binding(get: { query }, set: { query = $0; cursors = [""] }),
+                scanLimit: path == "/products" || path == "/inventory" ? 240 : nil)
+            if path == "/documents" || path == "/suppliers" || path == "/inventory" {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { listActions }
+                    VStack(alignment: .leading, spacing: 8) { listActions }
+                }
+            }
+            if showFilters { filters }
             if ship != nil && batchMode { bulkActions }
             if let error {
                 ErrorMessage(message: error)
@@ -425,8 +496,10 @@ struct RecordList: View {
                         }
                     }
                 } else {
-                    ForEach(searchEnabled ? page.items : Array(page.items.prefix(6))) { item in
-                        if path == "/suppliers" {
+                    ForEach(page.items) { item in
+                        if path == "/documents", let open {
+                            DocumentRecord(item: item) { open(item) }
+                        } else if path == "/suppliers" {
                             row(item)
                         } else if let open {
                             Button { open(item) } label: { row(item) }.buttonStyle(.plain)
@@ -435,7 +508,7 @@ struct RecordList: View {
                         }
                     }
                 }
-                if searchEnabled && (cursors.count > 1 || page.nextCursor != nil) {
+                if cursors.count > 1 || page.nextCursor != nil {
                     HStack {
                         Button("上一页") { cursors.removeLast() }.buttonStyle(SwiftAction()).disabled(cursors.count == 1)
                         Button("下一页") { if let next = page.nextCursor { cursors.append(next) } }
@@ -446,7 +519,11 @@ struct RecordList: View {
                 ProgressView("正在加载")
             }
         }
-        .sheet(item: $stockDetail, onDismiss: openStockDestination) { stockDetails($0) }
+        .fullScreenCover(item: $stockDetail, onDismiss: openStockDestination) { batch in
+            InventoryBatch(api: api, batch: batch, revision: revision, close: { stockDetail = nil },
+                open: { stockDestination = .document($0); stockDetail = nil },
+                ship: ship == nil ? nil : { stockDestination = .shipment($0); stockDetail = nil })
+        }
         .sheet(isPresented: $selectingSupplier) {
             SwiftSheet(title: "选择供应商", close: { selectingSupplier = false }) {
                 ChoiceList(api: api, path: "/suppliers", warehouse: warehouse) { supplier = $0; selectingSupplier = false }
@@ -459,12 +536,6 @@ struct RecordList: View {
         }
         .onChange(of: filterKey) { _, _ in cursors = [""] }
         .onChange(of: warehouse) { _, _ in cursors = [""] }
-        .onAppear {
-            guard !initializedFilters else { return }
-            supplier = initialSupplier
-            outstanding = finance || initialSupplier != nil
-            initializedFilters = true
-        }
         .task(id: "\(path)|\(warehouse)|\(query)|\(cursors.last ?? "")|\(revision)|\(retry)|\(filterKey)") {
             selected = []
             selectionError = nil
@@ -473,7 +544,8 @@ struct RecordList: View {
             do {
                 try await Task.sleep(for: .milliseconds(150))
                 page = try await api.list(path, search: query, cursor: cursors.last ?? "", warehouse: warehouse,
-                    filters: ["from": from, "to": to, "type": finance ? "receipt" : type, "supplierId": supplier?.id ?? "", "skuId": sku?.id ?? "", "withSupplier": finance ? "true" : "", "outstanding": outstanding ? "true" : ""])
+                    filters: inventoryFilters.merging(["from": from, "to": to, "register": register, "status": status, "view": path == "/inventory" ? "batches" : "",
+                        "outstanding": outstanding ? "true" : ""]) { first, _ in first })
             } catch is CancellationError {}
             catch { self.error = error.localizedDescription }
         }
@@ -481,7 +553,7 @@ struct RecordList: View {
 
     private var searchLabel: String {
         switch path {
-        case "/inventory": "搜索商品、供应商或批次"
+        case "/inventory": "搜索商品、批号、SN 或入库单号"
         case "/documents": "搜索单据"
         case "/products": "搜索商品、SKU 或条码"
         case "/suppliers": "搜索供应商"
@@ -491,14 +563,14 @@ struct RecordList: View {
 
     @ViewBuilder
     private var listActions: some View {
-        let filtered = !from.isEmpty || !to.isEmpty || !type.isEmpty || supplier != nil || sku != nil || outstanding
+        let filtered = !from.isEmpty || !to.isEmpty || !status.isEmpty || !valuation.isEmpty || supplier != nil || sku != nil || !itemKind.isEmpty || outstanding
         Button { showFilters.toggle() } label: {
             Label(showFilters ? "收起筛选" : filtered ? "筛选 · 已启用" : "筛选", systemImage: "line.3.horizontal.decrease")
                 .fixedSize().frame(maxWidth: .infinity)
         }.buttonStyle(SwiftAction())
         if ship != nil {
             Button { batchMode.toggle(); selected = []; selectionError = nil } label: {
-                Text(batchMode ? "结束多选" : "批量出库").fixedSize().frame(maxWidth: .infinity)
+                Text(batchMode ? "返回库存余额" : "批量出库").fixedSize().frame(maxWidth: .infinity)
             }.buttonStyle(SwiftAction())
         }
     }
@@ -511,23 +583,31 @@ struct RecordList: View {
             }
             if path == "/inventory" {
                 WorkspaceRow(title: "商品", value: sku?.nameAndCode ?? "全部商品") { selectingSku = true }
+                Picker("商品用途", selection: $itemKind) {
+                    Text("全部").tag("")
+                    ForEach(ItemKind.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                }
             }
-            if path == "/documents" || path == "/inventory" {
+            if path == "/inventory" {
+                Picker("来源计价", selection: $valuation) {
+                    Text("全部来源").tag("")
+                    Text("已计价来源").tag("priced")
+                    Text("待核算来源").tag("pending")
+                }
+            }
+            if path == "/inventory" || path == "/documents" && (register.isEmpty || register == "receipt") {
                 WorkspaceRow(title: "供应商", value: supplier?.nameAndCode ?? "全部供应商") { selectingSupplier = true }
             }
-            if path == "/documents" {
-                if !finance {
-                    Picker("单据类型", selection: $type) {
-                        Text("全部").tag("")
-                        Text("入库").tag("receipt")
-                        Text("出库").tag("shipment")
-                        Text("冲销").tag("reversal")
-                    }
+            if path == "/documents" && register != "reversal" {
+                Picker("状态", selection: $status) {
+                    Text("全部状态").tag("")
+                    Text("已过账").tag("posted")
+                    Text("已冲销").tag("reversed")
                 }
-                Toggle("仅待付款", isOn: $outstanding)
+                if register.isEmpty || register == "receipt" { Toggle("仅待付款", isOn: $outstanding) }
             }
             Button("清除筛选") {
-                query = ""; from = ""; to = ""; type = ""; supplier = nil; sku = nil; outstanding = false; cursors = [""]
+                query = ""; from = ""; to = ""; status = ""; valuation = ""; supplier = nil; sku = nil; itemKind = ""; outstanding = false; cursors = [""]
             }.frame(minHeight: 44)
         }
     }
@@ -537,18 +617,19 @@ struct RecordList: View {
             SectionHeading("批量出库")
             ErrorMessage(message: selectionError)
             Button {
-                startShipment(page?.items.filter { selected.contains($0.id) } ?? [])
+                Task { await shipBatches(page?.items.filter { selected.contains($0.id) } ?? []) }
             } label: {
                 Text("出库所选（\(selected.count)）").frame(maxWidth: .infinity)
             }.buttonStyle(SwiftAction(primary: true)).disabled(selected.isEmpty || selecting)
-            Button(selecting ? "正在读取库存…" : "按筛选结果出库") { Task { await shipFiltered() } }
+            Button(selecting ? "正在读取库存…" : "按筛选结果出库") { Task { await shipBatches(nil) } }
                 .frame(minHeight: 44).disabled(selecting || page?.items.isEmpty != false)
         }
     }
 
     private func inventoryRow(_ item: StockRecord) -> some View {
         let checked = selected.contains(item.id)
-        let subtitle = [item.warehouse, item.serial?.isEmpty == false ? item.serial : item.receiptNumber]
+        let subtitle = [item.warehouse, item.batchNumber,
+                        item.receiptNumber?.isEmpty == false ? item.receiptNumber : "\(item.receiptCount ?? 0) 张入库单"]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return Button {
             if !batchMode { stockDetail = item }
@@ -580,36 +661,11 @@ struct RecordList: View {
         .accessibilityAddTraits(checked ? .isSelected : [])
     }
 
-    private func stockDetails(_ item: StockRecord) -> some View {
-        let related = page?.items.filter { $0.skuId == item.skuId && $0.warehouseId == item.warehouseId } ?? []
-        return SwiftSheet(title: item.catalogName, close: { stockDetail = nil }, primaryTitle: ship == nil ? nil : "出库",
-            primaryAction: { stockDestination = .shipment(item); stockDetail = nil }) {
-            SwiftCard {
-                Text("可用 \(item.quantity ?? "") \(item.unit ?? "")")
-                    .font(.title2.bold().monospacedDigit()).foregroundStyle(Palette.accent)
-                VisibleFields(entries: [
-                    ("SKU", item.code), ("仓库", item.warehouse), ("供应商", item.supplier),
-                    ("入库批次", item.receiptNumber), (item.serialLabel ?? "SN", item.serial),
-                    ("库存金额（CNY）", item.priced == false ? "待补价格" : item.stockValue),
-                    ("商品条码", item.barcode?.isEmpty == false ? item.barcode : item.productBarcode)
-                ] + (item.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
-            }
-            if open != nil, item.receiptId != nil {
-                WorkspaceRow(title: "查看入库单", icon: "doc.text") { stockDestination = .document(item); stockDetail = nil }
-            }
-            if ship != nil && item.serial?.isEmpty == false && related.count > 1 {
-                Button("选中本页同商品（\(related.count) 件）") {
-                    selected = Set(related.map(\.id)); batchMode = true; stockDetail = nil
-                }.buttonStyle(SwiftAction())
-            }
-        }
-    }
-
     private func openStockDestination() {
         let destination = stockDestination
         stockDestination = nil
         switch destination {
-        case .document(let item): open?(item)
+        case .document(let id): openDocument?(id)
         case .shipment(let item): startShipment([item])
         case nil: break
         }
@@ -622,31 +678,39 @@ struct RecordList: View {
         ship?(items)
     }
 
-    private func shipFiltered() async {
+    private func shipBatches(_ batches: [StockRecord]?) async {
         selecting = true
         defer { selecting = false }
         do {
-            let result = try await api.list(path, search: query, warehouse: warehouse,
-                filters: ["supplierId": supplier?.id ?? "", "skuId": sku?.id ?? ""], limit: 50)
-            if result.nextCursor != nil { selectionError = "单据最多 50 个批次，请缩小筛选范围" }
-            else { startShipment(result.items) }
+            if let batches, Set(batches.compactMap(\.warehouseId)).count != 1 {
+                selectionError = "请选择同一仓库的批次"
+                return
+            }
+            let groups: [StockRecord?] = batches?.map(Optional.some) ?? [nil]
+            var sources: [StockRecord] = []
+            for batch in groups {
+                var filters = inventoryFilters
+                filters["batchId"] = batch?.batchId
+                let result = try await api.list("/inventory", search: query, warehouse: batch?.warehouseId ?? warehouse,
+                                                filters: filters, limit: 50)
+                guard result.nextCursor?.isEmpty != false, sources.count + result.items.count <= 50 else {
+                    selectionError = "单据最多 50 条入库来源，请缩小筛选范围"
+                    return
+                }
+                sources.append(contentsOf: result.items)
+            }
+            startShipment(sources)
         } catch { selectionError = error.localizedDescription }
     }
 
     private func row(_ item: StockRecord) -> some View {
         SwiftCard {
-            Text(item.number.map { "\($0) · \(movementLabel(item.type))" } ?? item.catalogName).font(.headline)
-            if let lines = item.lines, let line = lines.first {
-                Text(lines.count > 1 ? "\(line.name) · 共 \(lines.count) 项" : "\(line.name) · \(line.quantity) \(line.unit)")
-            }
-            if let warehouse = item.warehouse { Text(warehouse).foregroundStyle(.secondary) }
-            if let amount = item.quantity { Text("可用 \(amount) \(item.unit ?? "")").monospacedDigit().foregroundStyle(Palette.accent) }
-            if let businessDate = item.businessDate { Text(businessDate).font(.caption).foregroundStyle(.secondary) }
+            Text(item.catalogName).font(.headline)
+            if let kind = item.kind.flatMap(ItemKind.init(rawValue:)) { Text(kind.label).font(.caption) }
             VisibleFields(entries: [("编码", item.code), ("地址", item.address),
-                ("商品条码", item.barcode?.isEmpty == false ? item.barcode : item.productBarcode), ("入库批次", item.receiptNumber), ("供应商", item.supplier), ("金额（CNY）", item.amount),
-                ("库存金额（CNY）", item.priced == false ? "待补价格" : item.stockValue), ("联系人", item.contact), ("电话", item.phone),
-                ("备注", path == "/suppliers" ? item.note : nil), ("当前未付（CNY）", path == "/suppliers" || finance ? item.outstanding : nil),
-                (item.serialLabel ?? "SN", item.serial)]
+                ("商品条码", item.barcode?.isEmpty == false ? item.barcode : item.productBarcode),
+                ("联系人", item.contact), ("电话", item.phone), ("备注", path == "/suppliers" ? item.note : nil),
+                ("当前未付（CNY）", path == "/suppliers" ? item.outstanding : nil)]
                 + (item.customFields ?? []).map { ($0.name, Optional($0.displayedValue)) })
             if path == "/suppliers" {
                 if let open { Button("编辑供应商") { open(item) }.buttonStyle(SwiftAction()) }
@@ -658,11 +722,123 @@ struct RecordList: View {
     }
 }
 
+private struct DocumentRecord: View {
+    let item: StockRecord
+    var batch: StockRecord?
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            SwiftCard {
+                HStack {
+                    Text(item.number ?? "").font(.headline)
+                    Spacer()
+                    Text(item.reversedById?.isEmpty == false ? "已冲销" : "已过账").font(.caption).foregroundStyle(Palette.accent)
+                }
+                let lines = (item.lines ?? []).filter { line in
+                    guard let batch else { return true }
+                    if let id = line.batchId, !id.isEmpty { return id == batch.batchId }
+                    return line.skuId == batch.skuId && line.batchNumber == batch.batchNumber
+                }
+                if let first = lines.first {
+                    let quantity = batch == nil ? "" : "\(first.quantity) \(first.unit)"
+                    Text([documentLabel(item), first.name, lines.count > 1 ? "共 \(lines.count) 项" : quantity]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                }
+                Text([item.businessDate, item.warehouse, item.supplier].compactMap { $0 }
+                    .filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                if let amount = item.isProduction ? item.productionCost : item.amount, !amount.isEmpty {
+                    Text("¥\(amount)").font(.subheadline.monospacedDigit())
+                }
+            }
+        }.buttonStyle(.plain)
+    }
+}
+
+private struct InventoryBatch: View {
+    let api: SwiftAPI
+    let batch: StockRecord
+    let revision: Int
+    let close: () -> Void
+    let open: (String) -> Void
+    let ship: ((StockRecord) -> Void)?
+    @State private var history = false
+    @State private var cursors = [""]
+    @State private var page: RecordPage?
+    @State private var balance: RecordPage?
+    @State private var error: String?
+    @State private var retry = 0
+
+    var body: some View {
+        SwiftSheet(title: batch.catalogName + " · " + (batch.batchNumber ?? ""), width: 780, page: true, close: close) {
+            SwiftCard {
+                Text(batch.warehouse ?? "").font(.headline)
+                if let balance {
+                    let item = balance.items.first
+                    Text("可用 \(item?.quantity ?? "0") \(batch.unit ?? "")")
+                    Text("已计价金额 ¥\(item?.stockValue ?? "0.00")")
+                }
+            }
+            Picker("批次详情", selection: $history) {
+                Text("入库来源").tag(false)
+                Text("出入库记录").tag(true)
+            }.pickerStyle(.segmented)
+            .onChange(of: history) { _, _ in cursors = [""] }
+            if let error {
+                ErrorMessage(message: error)
+                Button("重试") { retry += 1 }.buttonStyle(SwiftAction())
+            } else if let page {
+                if page.items.isEmpty { Text(history ? "暂无出入库记录" : "此批次暂无可用来源").foregroundStyle(.secondary) }
+                ForEach(page.items) { row in
+                    if history { DocumentRecord(item: row, batch: batch) { open(row.id) } }
+                    else {
+                        SwiftCard {
+                            if let id = row.receiptId {
+                                WorkspaceRow(title: "入库单 " + (row.receiptNumber ?? ""), value: row.businessDate, icon: "doc.text") { open(id) }
+                            }
+                            VisibleFields(entries: [("供应商", row.supplier), ("可用量", row.quantity), (row.serialLabel ?? "SN", row.serial),
+                                ("已计价金额", row.priced == true ? row.stockValue : "待核算成本")])
+                            if let id = row.productionIssueId {
+                                Button("生产单 " + (row.productionIssueNumber ?? "")) { open(id) }.buttonStyle(SwiftAction())
+                            }
+                            if let ship { Button("出库此来源") { ship(row) }.buttonStyle(SwiftAction()) }
+                        }
+                    }
+                }
+                HStack {
+                    if cursors.count > 1 { Button("上一页") { cursors.removeLast() }.buttonStyle(SwiftAction()) }
+                    if let next = page.nextCursor, !next.isEmpty { Button("下一页") { cursors.append(next) }.buttonStyle(SwiftAction()) }
+                }
+            } else {
+                ProgressView("正在加载")
+            }
+        }
+        .task(id: "\(revision)|\(retry)") {
+            balance = try? await api.list("/inventory", warehouse: batch.warehouseId ?? "",
+                filters: ["batchId": batch.batchId ?? "", "view": "batches"])
+        }
+        .task(id: "\(history)|\(cursors.last ?? "")|\(revision)|\(retry)") {
+            page = nil; error = nil
+            var filters = ["batchId": batch.batchId ?? ""]
+            if history {
+                filters["skuId"] = batch.skuId
+                filters["batchNumber"] = batch.batchNumber
+            }
+            do {
+                page = try await api.list(history ? "/documents" : "/inventory", cursor: cursors.last ?? "",
+                    warehouse: batch.warehouseId ?? "", filters: filters)
+            } catch is CancellationError {}
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 struct ChoiceList: View {
     let api: SwiftAPI
     let path: String
     let warehouse: String
     var barcode = ""
+    var itemKind = ""
     var chooseGroup: (([StockRecord]) -> Void)? = nil
     let choose: (StockRecord) -> Void
     @State private var search = ""
@@ -679,11 +855,11 @@ struct ChoiceList: View {
                 if result.items.isEmpty { Text("暂无选项") }
                 if let chooseGroup {
                     let groups = Dictionary(grouping: result.items.filter { $0.serial?.isEmpty == false }) {
-                        ($0.warehouseId ?? "") + ($0.skuId ?? "")
+                        ($0.warehouseId ?? "") + ($0.batchId ?? "")
                     }
                     ForEach(groups.keys.sorted(), id: \.self) { key in
                         if let group = groups[key], group.count > 1, let first = group.first {
-                            Button("添加本页 \(first.name ?? "") · \(first.warehouse ?? "") · \(group.count) 件") {
+                            Button("添加本页 \(first.name ?? "") · \(first.batchNumber ?? "") · \(group.count) 件") {
                                 chooseGroup(group)
                             }.buttonStyle(SwiftAction())
                         }
@@ -708,12 +884,12 @@ struct ChoiceList: View {
                 ProgressView("正在加载")
             }
         }
-        .task(id: search + "|" + cursor) {
+        .task(id: path + "|" + search + "|" + cursor + "|" + itemKind) {
             error = nil
             result = nil
             do {
                 try await Task.sleep(for: .milliseconds(150))
-                result = try await api.list(path, search: search, cursor: cursor, warehouse: warehouse, filters: ["barcode": barcode])
+                result = try await api.list(path, search: search, cursor: cursor, warehouse: warehouse, filters: ["barcode": barcode, "itemKind": itemKind])
             } catch is CancellationError {}
             catch { self.error = error.localizedDescription }
         }
@@ -725,7 +901,7 @@ struct ChoiceList: View {
             let code = row.barcode?.isEmpty == false ? row.barcode : row.productBarcode
             parts = [row.specification, code, row.unit]
         case "/inventory":
-            parts = [row.specification, row.serial?.isEmpty == false ? row.serial : row.receiptNumber,
+            parts = [row.specification, row.batchNumber, row.receiptNumber, row.serial,
                      "可用 \(row.quantity ?? "") \(row.unit ?? "")"]
         case "/suppliers": parts = [row.contact, row.phone]
         default: parts = [row.address]
@@ -741,6 +917,7 @@ struct Detail: View {
     let session: Session
     let finance: Bool
     let close: () -> Void
+    let finish: (StockRecord) -> Void
     let reverse: (StockRecord) -> Void
     @State private var selected: String?
     @State private var row: StockRecord?
@@ -757,14 +934,15 @@ struct Detail: View {
     @State private var signature = true
 
     var body: some View {
-        SwiftSheet(title: row?.number ?? "库存单据", locked: saving || printing || paying, width: 860, close: close) {
+        SwiftSheet(title: row?.number ?? "库存单据", locked: saving || printing || paying, width: 860, page: true, close: editing ? { editing = false } : close) {
             ErrorMessage(message: error)
             if let row {
                 SwiftCard {
-                    Text(movementLabel(row.type) + (row.reversedById?.isEmpty == false ? " · 已冲销" : " · 已过账")).font(.headline)
+                    Text(documentLabel(row) + (row.reversedById?.isEmpty == false ? " · 已冲销" : " · 已过账")).font(.headline)
                     Text("\(row.businessDate ?? "") · \(row.warehouse ?? "") · 经办 \(row.actor ?? "")")
                     VisibleFields(entries: [("供应商", row.supplier), ("付款到期日", row.dueDate),
-                        ("单据金额（CNY）", row.amount), ("备注", row.note)])
+                        ("单据金额（CNY）", row.amount), ("备注", row.note), ("成品", row.productionItem?.name),
+                        (row.productionOutputSkuId != nil ? "领料成本（CNY）" : "生产成本（CNY）", row.isProduction ? row.productionCost ?? "待核算" : nil), ("加工费（CNY）", row.processingCost)])
                 }
                 if editing {
                     CorrectionView(api: api, document: row, locked: $saving, close: { editing = false }) {
@@ -778,8 +956,8 @@ struct Detail: View {
                     ForEach(row.lines ?? []) { line in
                         SwiftCard {
                             Text("\(line.name) · \(line.code)").font(.headline)
-                            Text("\(line.quantity) \(line.unit) · 单价 \(line.unitPrice.isEmpty ? "待补" : line.unitPrice)").monospacedDigit()
-                            VisibleFields(entries: [(line.serialLabel, line.serial), ("金额（CNY）", line.amount), ("来源供应商", line.sourceSupplier), ("过账后批次余量", line.balanceAfter)]
+                            Text("\(line.quantity) \(line.unit)" + (row.isProduction ? "" : " · 单价 \(line.unitPrice.isEmpty ? "待补" : line.unitPrice)")).monospacedDigit()
+                            VisibleFields(entries: [("批次号", line.batchNumber), (line.serialLabel, line.serial), ("金额（CNY）", line.amount), ("来源供应商", line.sourceSupplier), ("过账后来源余量", line.balanceAfter)]
                                 + line.customFields.map { ($0.name, Optional($0.displayedValue)) })
                             if !line.sourceDocumentId.isEmpty {
                                 Button("查看来源 \(line.sourceNumber)") { selected = line.sourceDocumentId }.buttonStyle(SwiftAction())
@@ -790,6 +968,15 @@ struct Detail: View {
                         Button("\(shipment.number) · 关联出库\(shipment.reversed ? "（已冲销）" : "")") {
                             selected = shipment.id
                         }.buttonStyle(SwiftAction())
+                    }
+                    if let issue = row.productionIssueId {
+                        Button("生产单 " + (row.productionIssueNumber ?? "")) { selected = issue }.buttonStyle(SwiftAction())
+                    }
+                    if let receipt = row.productionReceiptId {
+                        Button("完工入库 " + (row.productionReceiptNumber ?? "")) { selected = receipt }.buttonStyle(SwiftAction())
+                    }
+                    if session.canPost, row.productionItem != nil, row.productionReceiptId == nil, row.reversedById?.isEmpty != false {
+                        Button("完工入库") { finish(row) }.buttonStyle(SwiftAction(primary: true))
                     }
                     if let original = row.reversesId, !original.isEmpty {
                         Button("查看原单") { selected = original }.buttonStyle(SwiftAction())
@@ -873,7 +1060,7 @@ private struct CorrectionView: View {
                 SwiftCard {
                     Text(line.name).font(.headline)
                     SwiftField(label: "更正单价（CNY）", value: $line.price, keyboard: .decimalPad)
-                        .disabled(document.paid != "0.00")
+                        .disabled(document.paid != "0.00" || document.isProduction)
                     CustomFieldInputs(fields: $line.fields)
                 }
             }
@@ -968,13 +1155,14 @@ struct CustomFieldInputs: View {
                 } else {
                     SwiftField(label: "字段名称", value: $fields[index].name)
                     HStack {
-                        Picker("类型", selection: $fields[index].type) {
+                        Picker("类型", selection: Binding(get: { fields[index].type }, set: { type in
+                            guard type != fields[index].type else { return }
+                            fields[index] = CustomEntry(name: fields[index].name, type: type)
+                        })) {
                             Text("文本").tag("text")
                             Text("日期").tag("date")
                             Text("开关").tag("switch")
                             Text("下拉").tag("select")
-                        }.onChange(of: fields[index].type) { _, _ in
-                            fields[index].value = ""; fields[index].options = nil
                         }
                         Button("移除") { fields.remove(at: index) }.buttonStyle(SwiftAction())
                     }
@@ -982,6 +1170,9 @@ struct CustomFieldInputs: View {
                         SwiftField(label: "选项（逗号分隔）", value: Binding(
                             get: { fields[index].options?.joined(separator: ",") ?? "" },
                             set: { fields[index].options = $0.components(separatedBy: ","); fields[index].value = "" }))
+                    }
+                    if fields[index].type == "text" {
+                        Toggle("扫码录入", isOn: Binding(get: { fields[index].scan == true }, set: { fields[index].scan = $0 }))
                     }
                 }
                 FieldContent(field: $fields[index], label: index < locked ? fields[index].name : "内容")
@@ -1010,17 +1201,15 @@ private struct FieldContent: View {
                     Text(value).tag(value)
                 }
             }
-        default: SwiftField(label: label, value: $field.value)
+        default: SwiftField(label: label, value: $field.value, scanLimit: field.scan == true ? 600 : nil)
         }
     }
 }
 
-private struct StatementEditor: View {
+struct StatementPage: View {
     let api: SwiftAPI
     let warehouse: String
-    let initialSupplier: StockRecord?
-    let pay: ((StockRecord, String, String) -> Void)?
-    let close: () -> Void
+    let pay: ((StockRecord?, String, String) -> Void)?
 
     @State private var supplier: StockRecord?
     @State private var choosing = false
@@ -1033,29 +1222,25 @@ private struct StatementEditor: View {
     @State private var proceedToSettlement = false
 
     var body: some View {
-        SwiftSheet(title: choosing ? "选择供应商" : "供应商入库汇总", locked: busy, width: 530,
-            close: { if choosing { choosing = false } else { close() } },
-            primaryTitle: choosing ? nil : busy ? "生成中…" : "生成预览",
-            primaryDisabled: supplier == nil || from.isEmpty || to.isEmpty,
-            primaryAction: { Task { await prepare() } }) {
+        SwiftCard {
+            SectionHeading("制单范围")
+            WorkspaceRow(title: "供应商", value: supplier?.nameAndCode ?? "选择供应商", icon: "person.crop.circle") {
+                choosing = true
+            }
+            DateInput(label: "开始日期", value: $from)
+            DateInput(label: "结束日期", value: $to)
+            Picker("纸张", selection: $paper) {
+                Text("241 × 93 mm 连续纸").tag("continuous")
+                Text("A4").tag("a4")
+            }
             ErrorMessage(message: error)
-            if choosing {
+            Button(busy ? "生成中…" : "生成预览") { Task { await prepare() } }
+                .buttonStyle(SwiftAction(primary: true))
+                .disabled(supplier == nil || from.isEmpty || to < from)
+        }.disabled(busy)
+        .sheet(isPresented: $choosing) {
+            SwiftSheet(title: "选择供应商", close: { choosing = false }) {
                 ChoiceList(api: api, path: "/suppliers", warehouse: warehouse) { supplier = $0; choosing = false }
-            } else {
-                SwiftCard {
-                    SectionHeading("制单范围")
-                    WorkspaceRow(title: "供应商", value: supplier?.nameAndCode ?? "选择供应商", icon: "person.crop.circle") {
-                        choosing = true
-                    }
-                    DateInput(label: "开始日期", value: $from)
-                    DateInput(label: "结束日期", value: $to)
-                }.disabled(busy)
-                SwiftCard {
-                    Picker("纸张", selection: $paper) {
-                        Text("241 × 93 mm 连续纸").tag("continuous")
-                        Text("A4").tag("a4")
-                    }
-                }.disabled(busy)
             }
         }
         .sheet(item: $preview, onDismiss: {
@@ -1068,7 +1253,6 @@ private struct StatementEditor: View {
             }, close: { preview = nil })
         }
         .task {
-            if supplier == nil { supplier = initialSupplier }
             do {
                 let date = try await api.clock().today
                 if from.isEmpty { from = date }
@@ -1084,6 +1268,7 @@ private struct StatementEditor: View {
         error = nil
         defer { busy = false }
         do { preview = try await api.receiptStatement(warehouse: warehouse, supplier: supplier.id, from: from, to: to, paper: paper) }
+        catch is CancellationError {}
         catch { self.error = error.localizedDescription }
     }
 }
@@ -1141,109 +1326,6 @@ private struct PrintPage: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {}
-}
-
-private struct FinanceView: View {
-    let api: SwiftAPI
-    let warehouse: String
-    let revision: Int
-    @State private var selectingPeriod = false
-    @State private var from = ""
-    @State private var to = ""
-    @State private var queryFrom = ""
-    @State private var queryTo = ""
-    @State private var refresh = 0
-    @State private var report: FinancialReport?
-    @State private var error: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            WorkspaceRow(title: "统计期间", value: period, icon: "calendar") {
-                from = queryFrom
-                to = queryTo
-                selectingPeriod = true
-            }
-            .padding(.horizontal, 8)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-            if let error {
-                ErrorMessage(message: error)
-                Button("重试") { refresh += 1 }.buttonStyle(SwiftAction())
-            } else if let report {
-                SwiftCard {
-                    SectionHeading("当前余额")
-                    metric("已计价库存", report.stockValue, emphasized: true)
-                    metric("供应商欠款", report.outstanding, emphasized: true)
-                    metric("未计价库存项", String(report.unpricedBalances))
-                }
-                SwiftCard {
-                    SectionHeading("期间汇总")
-                    Text("组织时区 \(report.timezone)").font(.caption).foregroundStyle(.secondary)
-                    values(report.totals)
-                }
-                if report.days.count > 1 {
-                    SectionHeading("每日明细")
-                    ForEach(report.days, id: \.date) { day in
-                        SwiftCard {
-                            SectionHeading(day.date)
-                            values(day)
-                        }
-                    }
-                }
-            } else {
-                ProgressView("正在加载")
-            }
-        }
-        .sheet(isPresented: $selectingPeriod) {
-            SwiftSheet(title: "统计期间", width: 420, close: { selectingPeriod = false }, primaryTitle: "查询",
-                primaryAction: { queryFrom = from; queryTo = to; refresh += 1; selectingPeriod = false }) {
-                SwiftCard {
-                    DateInput(label: "开始日期", value: $from)
-                    Divider()
-                    DateInput(label: "结束日期", value: $to)
-                }
-                Button("今天") { queryFrom = ""; queryTo = ""; refresh += 1; selectingPeriod = false }
-                    .buttonStyle(SwiftAction())
-            }
-        }
-        .task(id: "\(warehouse)|\(revision)|\(refresh)") {
-            report = nil
-            error = nil
-            do { report = try await api.finance(warehouse: warehouse, from: queryFrom, to: queryTo) }
-            catch is CancellationError {}
-            catch { self.error = error.localizedDescription }
-        }
-    }
-
-    private var period: String {
-        if let report {
-            let dates = report.from == report.to ? report.from : "\(report.from) 至 \(report.to)"
-            return "\(dates) · \(report.currency)"
-        }
-        let dates = [queryFrom, queryTo].filter { !$0.isEmpty }
-        if dates.isEmpty { return "今天" }
-        return queryFrom == queryTo ? queryFrom : dates.joined(separator: " 至 ")
-    }
-
-    private func metric(_ label: String, _ value: String, emphasized: Bool = false) -> some View {
-        LabeledContent {
-            Text(value).fontWeight(emphasized ? .bold : .medium).monospacedDigit()
-                .foregroundStyle(emphasized ? Palette.accent : Color.primary)
-        } label: {
-            Text(label).foregroundStyle(.secondary)
-        }.font(.subheadline)
-    }
-
-    @ViewBuilder
-    private func values(_ day: FinancialDay) -> some View {
-        metric("入库金额", day.receipts)
-        metric("出库金额", day.shipments)
-        metric("已计价出库成本", day.shipmentCost)
-        metric("供应商净付款", day.payments)
-        Divider()
-        metric("销售毛利", day.grossProfit.isEmpty ? "成本或售价缺失" : day.grossProfit, emphasized: true)
-        metric("未定价入库笔数", String(day.unpricedReceipts))
-        metric("金额或成本不全的出库笔数", String(day.incompleteShipments))
-    }
 }
 
 private struct PaymentView: View {
