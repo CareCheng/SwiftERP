@@ -1,13 +1,13 @@
 {
-  "version": "v0.1.2-rc.9",
-  "notes": "# SwiftERP 0.1.2 RC9\n\n- 将桌面 macOS Universal DMG 作业也切换到可用的 macOS 26 Intel runner，继续使用 Universal Apple target 生成完整 DMG。\n- RC8 已通过 Android、iOS、服务端 ARM64 交叉归档和其他平台构建。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端直接提供 Windows NSIS、Linux DEB 及 macOS Universal DMG 安装包。桌面端只检查版本并提醒，更新使用完整安装包。\n- Android 提供签名 Release APK，iOS 提供 Release arm64 IPA。iOS 包在未配置 Apple 分发证书时保持未签名，交付前须由 Apple 团队签名。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.9。\n- 服务端可在 Web 管理页启动全量更新并自动验证签名。桌面、Android 和 iOS 提供新版本与更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/51568428967。\n",
+  "version": "v0.1.2-rc.11",
+  "notes": "# SwiftERP 0.1.2 RC11\n\n- Web、桌面、Android 和 iOS 将库存余额、批次详情、出入库台账和建单拆成独立页面。批次内可查入库来源和出入库记录。库存支持计价筛选及从多个来源选货出库，单据台账可按入库、出库、生产和冲销筛选。\n- 支持原材料领用、完工入库和成品销售。成品成本由领用成本和加工费结转，可沿业务批次追溯来源。\n- 桌面、Android 和 iOS 可在已授权的离线工作区保存草稿及待同步单据，恢复连接后按顺序过账。\n- 工作台新增作业趋势、库存计价和应付款概览。财务可查看期间统计、供应商结算及出入库明细。\n- Android 使用新版 Fragment 依赖处理系统权限和设备解锁返回结果。\n- 服务端升级 SQLite 至 schema 8。先备份状态目录或数据卷并升级服务端，再更新客户端。已登录客户端首次联网后会刷新已确认缓存。\n\n- 服务端包包含启动器和内嵌 Web，覆盖 Windows、macOS、Linux 的 AMD64 与 ARM64。\n- 桌面端直接提供 Windows NSIS、Linux DEB 及 macOS Universal DMG 安装包。桌面端只检查版本并提醒，更新使用完整安装包。\n- Android 提供签名 Release APK，iOS 提供 Release arm64 IPA。iOS 包在未配置 Apple 分发证书时保持未签名，交付前须由 Apple 团队签名。\n- Compose 镜像为 ghcr.io/carecheng/swifterp-server:v0.1.2-rc.11。\n- 服务端可在 Web 管理页启动全量更新并自动验证签名。桌面、Android 和 iOS 提供新版本与更新日志提示，安装使用平台发行包。\n- 构建记录 https://github.com/CareCheng/SwiftERP/actions/runs/52485358513。\n",
   "desktop": {
-    "version": "v0.1.2-rc.9"
+    "version": "v0.1.2-rc.11"
   },
   "android": {
-    "build": 5
+    "build": 7
   },
   "ios": {
-    "build": 5
+    "build": 7
   }
 }
