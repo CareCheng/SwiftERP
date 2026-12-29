@@ -35,7 +35,7 @@ android {
         applicationId = "com.swifterp.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6
+        versionCode = 7
         versionName = "0.1.2"
         buildConfigField("boolean", "UPDATE_CANDIDATE",
             providers.gradleProperty("swifterpUpdateCandidate").orElse("false").get().toBooleanStrict().toString())
@@ -69,6 +69,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.credentials:credentials:1.6.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
+    implementation("androidx.fragment:fragment:1.8.9")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.10.0")
